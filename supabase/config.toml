@@ -1,0 +1,14 @@
+# Funciones del cobro con Mercado Pago.
+#
+# verify_jwt = false no las deja abiertas: las que usa la pantalla comprueban el
+# usuario contra Supabase Auth (la clave pública no alcanza) y la vuelta de la
+# autorización exige un state propio, vigente y de un solo uso.
+
+[functions.mp-conectar]
+verify_jwt = false
+
+[functions.mp-callback]
+verify_jwt = false
+
+[functions.mp-config]
+verify_jwt = false
