@@ -28,6 +28,13 @@ const VIDA_COBRO_MS = 10 * MIN
 // expira_en, y esa order vive como mucho VIDA_COBRO_MS. Pasado eso y un margen,
 // ninguna order suya se puede pagar ya: recién ahí se libera el lugar.
 const LIBERAR_CREANDO_MS = VIDA_COBRO_MS + 5 * MIN
+// Si la búsqueda por referencia no responde, se espera más antes de liberar,
+// pero no para siempre: a esa altura ninguna order suya puede seguir viva, y
+// si alguna se pagó la recuperan el aviso (que Mercado Pago reintenta) o
+// "Verificar" sobre el cobro cerrado, que vuelve a buscar.
+const LIBERAR_SIN_BUSQUEDA_MS = 60 * MIN
+// La búsqueda de Mercado Pago admite como mucho 30 días entre las dos fechas.
+const VENTANA_BUSQUEDA_MS = 30 * 24 * 60 * MIN - MIN
 const REVISAR_EN_LISTA_MS = MIN
 const INTENTOS_CAS = 5
 // Mercado Pago espera 22 s la respuesta del aviso.
@@ -61,6 +68,8 @@ const MENSAJES = Object.freeze({
   yaAbierto: 'Ya hay un cobro pendiente en esa cuenta por esa vía. Terminalo o cancelalo antes de crear otro.',
   descartado: 'Ese cobro ya se descartó.',
   noDescartable: 'Ese cobro no se puede descartar.',
+  noDescartableSinVerificar: 'Ese cobro se registró sin verificar y la mercadería ya salió: no se puede descartar. Registralo con "Registrar acá".',
+  noEncontradaEnMp: 'No encontramos ese cobro en Mercado Pago. Revisá la actividad de Mercado Pago antes de cobrar de otra forma.',
   noRegistrable: 'Ese cobro no está asignado para registrarse.',
   sinCaja: 'Esa cuenta no tiene una caja QR elegida.',
   sinPosnet: 'Esa cuenta no tiene un posnet elegido.',
@@ -217,12 +226,14 @@ export function crearResolver({
   // Mercado Pago que lo creó.
   async function sesionDe(c) {
     const s = await tokenDe(c.cuenta)
+    // Sin token propio no se le puede preguntar nada: cuenta como que Mercado
+    // Pago no respondió.
     if (s.error) {
       const [status, error] = ERRORES_DE_TOKEN[s.error] ?? ERRORES_DE_TOKEN.transitorio
-      return { falla: resultado(status, c, { error, codigo: s.error }) }
+      return { falla: resultado(status, c, { error, codigo: s.error, sinRespuesta: true }) }
     }
     if (!c.mp_user_id || String(s.conexion?.mp_user_id ?? '') !== String(c.mp_user_id)) {
-      return { falla: resultado(409, c, { error: MENSAJES.otroUsuario }) }
+      return { falla: resultado(409, c, { error: MENSAJES.otroUsuario, sinRespuesta: true }) }
     }
     return { s }
   }
@@ -233,9 +244,11 @@ export function crearResolver({
     return { r, revocado }
   }
 
-  const fallaMp = (c, revocado, error = MENSAJES.sinRespuesta) => (revocado
-    ? resultado(409, c, { error: ERRORES_DE_TOKEN.reconectar[1], codigo: 'reconectar' })
-    : resultado(502, c, { error }))
+  // `sinRespuesta` (interno, no llega al navegador): Mercado Pago no respondió
+  // o no se le pudo preguntar. Es lo único que deja forzar un sin_verificar.
+  const fallaMp = (c, revocado) => (revocado
+    ? resultado(409, c, { error: ERRORES_DE_TOKEN.reconectar[1], codigo: 'reconectar', sinRespuesta: true })
+    : resultado(502, c, { error: MENSAJES.sinRespuesta, sinRespuesta: true }))
 
   const esDelCobro = (order, c) => !!order && typeof order === 'object' &&
     order.external_reference === c.id &&
@@ -269,14 +282,18 @@ export function crearResolver({
   }
 
   // Anota la order en el cobro (una sola vez). Un 'creando' pasa a 'pendiente'.
-  function vincular(c, order) {
+  // `renovar`: la order se acaba de crear, así que vence en VIDA_COBRO_MS desde
+  // ahora. Una encontrada después (aviso, búsqueda) conserva el vencimiento
+  // original y la lista la vuelve a consultar enseguida.
+  function vincular(c, order, { renovar = false } = {}) {
     const orderId = String(order.id)
     const qr = typeof order.type_response?.qr_data === 'string' ? order.type_response.qr_data : null
     return cambiar(c, (a) => {
       if (a.order_id != null) return null
       const cambios = { order_id: orderId, qr_data: qr ?? a.qr_data ?? null }
       if (a.estado === 'creando') {
-        Object.assign(cambios, { estado: 'pendiente', expira_en: new Date(ms() + VIDA_COBRO_MS).toISOString() })
+        cambios.estado = 'pendiente'
+        if (renovar) cambios.expira_en = new Date(ms() + VIDA_COBRO_MS).toISOString()
       }
       return cambios
     })
@@ -303,7 +320,7 @@ export function crearResolver({
     const { r, revocado } = await pedir(s, c, 'POST', '/v1/orders', { body, idempotencia: c.id })
     const order = r.data
     if (r.ok && order && ID_ORDER.test(String(order.id ?? '')) && order.external_reference === c.id) {
-      const vinculado = await vincular(c, order)
+      const vinculado = await vincular(c, order, { renovar: true })
       if (vinculado.order_id !== String(order.id)) return resultado(409, vinculado, { error: MENSAJES.noCoincide })
       return aplicar(vinculado, order)
     }
@@ -319,26 +336,75 @@ export function crearResolver({
       return revocado ? fallaMp(final, true) : resultado(502, final, { error: MENSAJES.rechazado })
     }
     if (revocado) return fallaMp(c, true)
-    return primero
-      ? resultado(201, c, { aviso: MENSAJES.sinConfirmar })
-      : resultado(502, c, { error: MENSAJES.sinRespuesta })
+    return primero ? resultado(201, c, { aviso: MENSAJES.sinConfirmar }) : fallaMp(c, false)
+  }
+
+  // Busca en Mercado Pago, solo leyendo, la order de un cobro que no la tiene
+  // anotada: GET /v1/orders?external_reference=<id>&begin_date&end_date.
+  // -> { s, order } | { s, vacia } | { s, noSoportada } | { falla } (no respondió)
+  async function buscarOrder(c) {
+    const { s, falla } = await sesionDe(c)
+    if (falla) return { falla }
+    const sinMs = (t) => new Date(t).toISOString().replace(/\.\d{3}Z$/, 'Z')
+    // Desde un poco antes de crearlo (expira_en es la creación más VIDA_COBRO_MS).
+    const desde = vence(c) - VIDA_COBRO_MS - 5 * MIN
+    const hasta = Math.min(ms(), desde + VENTANA_BUSQUEDA_MS)
+    const query = new URLSearchParams({ external_reference: c.id, begin_date: sinMs(desde), end_date: sinMs(hasta) })
+    const { r, revocado } = await pedir(s, c, 'GET', `/v1/orders?${query}`)
+    if (r.ok) {
+      const lista = r.data?.data
+      if (!Array.isArray(lista)) return { s, noSoportada: true }
+      const propias = lista.filter((o) => o && typeof o === 'object' && ID_ORDER.test(String(o.id ?? '')) &&
+        esDelCobro(o, { ...c, order_id: null }))
+      if (propias.length) {
+        // La referencia es única por order; ante la duda, la que se pagó o la que sigue viva.
+        const order = propias.find((o) => estadoDesdeOrder(o) === 'acreditado') ??
+          propias.find((o) => ESTADOS_ABIERTOS.includes(estadoDesdeOrder(o))) ?? propias[0]
+        return { s, order }
+      }
+      // Vacía es la respuesta definitiva. Con orders que no son de este cobro,
+      // el filtro no se aplicó: no se sabe nada, como antes de buscar.
+      return lista.length ? { s, noSoportada: true } : { s, vacia: true }
+    }
+    const sinRespuesta = revocado || r.status === undefined || r.status >= 500 || [401, 408, 429].includes(r.status)
+    return sinRespuesta ? { falla: fallaMp(c, revocado) } : { s, noSoportada: true }
+  }
+
+  // Lo encontrado se anota y se acredita solo por la consulta de esa order.
+  async function recuperar(c, s, order) {
+    const vinculado = await vincular(c, order)
+    if (vinculado.order_id !== String(order.id)) return resultado(409, vinculado, { error: MENSAJES.noCoincide })
+    return consultarYAplicar(vinculado, s)
   }
 
   // Un 'creando' sin order pasado expira_en: no se vuelve a pedir (podría
-  // aparecer una order nueva en la caja). Se libera cuando ya ninguna order suya
-  // puede pagarse; si igual llega un pago, el aviso lo encuentra por la referencia.
+  // aparecer una order nueva en la caja). Primero se busca por la referencia:
+  // si aparece se vincula y sigue el camino normal (una order viva no se libera).
+  // Si no aparece, o la búsqueda no existe, se libera cuando ya ninguna order
+  // suya puede pagarse. Si la búsqueda no responde, se espera hasta el tope.
   async function creandoVencido(c) {
-    if (ms() > vence(c) + LIBERAR_CREANDO_MS) {
+    const b = await buscarOrder(c)
+    if (b.order) return recuperar(c, b.s, b.order)
+    const espera = b.falla ? LIBERAR_SIN_BUSQUEDA_MS : LIBERAR_CREANDO_MS
+    if (ms() > vence(c) + espera) {
       return resultado(200, await cambiar(c, (a) => (sinOrder(a) ? { estado: 'vencido' } : null)))
     }
     return resultado(200, c, { aviso: MENSAJES.sinSaber })
   }
 
+  // Cerrado sin order (rechazado, liberado o forzado sin verificar): solo se
+  // puede buscar por la referencia.
+  async function cerradoSinOrder(c) {
+    const b = await buscarOrder(c)
+    if (b.order) return recuperar(c, b.s, b.order)
+    if (b.falla) return b.falla
+    return resultado(200, c, { aviso: MENSAJES.noEncontradaEnMp })
+  }
+
   async function verificarFila(c) {
     if (c.estado === 'acreditado' || c.estado === 'descartado') return resultado(200, c)
     if (sinOrder(c) && !(ms() < vence(c))) return creandoVencido(c)
-    // Cerrado sin order (rechazado o liberado): no hay nada que consultar.
-    if (c.order_id == null && !sinOrder(c)) return resultado(200, c)
+    if (c.order_id == null && !sinOrder(c)) return cerradoSinOrder(c)
     const { s, falla } = await sesionDe(c)
     if (falla) return falla
     return sinOrder(c) ? pedirOrder(c, s, false) : consultarYAplicar(c, s)
@@ -363,8 +429,10 @@ export function crearResolver({
     if (revocado) return fallaMp(c, true)
     const respondio = r.ok || (r.status >= 400 && r.status < 500 && r.status !== 401 && r.status !== 429)
     if (!respondio) return fallaMp(c, false)
-    // Se negó (por ejemplo, ya estaba pagada): vale lo que diga la order.
+    // Se negó (por ejemplo, ya estaba pagada): vale lo que diga la order. Es una
+    // negativa explícita: aunque la consulta falle, no cuenta como sin respuesta.
     const final = await consultarYAplicar(c, s)
+    if (final.sinRespuesta) return resultado(409, c, { error: MENSAJES.noCancelo })
     if (final.status === 200 && abierto(final.cobro) && final.cobro.estado !== 'cancelando') {
       return resultado(409, final.cobro, { error: MENSAJES.noCancelo })
     }
@@ -377,7 +445,13 @@ export function crearResolver({
     if (!abierto(c)) return resultado(200, c)
     if (sinOrder(c) && !(ms() < vence(c))) {
       const r = await creandoVencido(c)
-      return r.cobro.estado === 'creando' ? resultado(409, r.cobro, { error: MENSAJES.sinSaber }) : r
+      if (r.cobro?.estado === 'creando') {
+        return resultado(409, r.cobro, { error: MENSAJES.sinSaber, sinRespuesta: true })
+      }
+      // La búsqueda encontró la order y sigue viva: se cancela como cualquier otra.
+      if (r.cobro?.order_id == null || !abierto(r.cobro)) return r
+      const { s, falla } = await sesionDe(r.cobro)
+      return falla ?? cancelarOrder(r.cobro, s)
     }
     const { s, falla } = await sesionDe(c)
     if (falla) return falla
@@ -396,15 +470,18 @@ export function crearResolver({
     if (!c) return noEncontrado()
     if (c.estado === 'descartado') return resultado(409, c, { error: MENSAJES.descartado })
     if (c.estado === 'acreditado' || c.sin_verificar) return resultado(200, c)
-    if (abierto(c)) await cancelar(c)
+    // Solo se da por cancelado sin confirmación si Mercado Pago no respondió (o
+    // no se le pudo preguntar). Si respondió que no, no se cambia nada.
+    const cancelacion = abierto(c) ? await cancelar(c) : null
+    const puedeForzar = cancelacion?.sinRespuesta === true
 
     const leido = await repo.leerCobro(id)
     let forzado = false
     const final = await cambiar(leido, (a) => {
       forzado = false
       if (['acreditado', 'descartado', 'cancelando'].includes(a.estado) || a.sin_verificar) return null
-      // Mercado Pago no confirmó la cancelación: se da por cancelado igual.
       if (abierto(a)) {
+        if (!puedeForzar) return null
         forzado = true
         return { estado: 'cancelado', sin_verificar: true }
       }
@@ -412,6 +489,9 @@ export function crearResolver({
     })
     if (final.estado === 'cancelando') return resultado(409, final, { error: MENSAJES.esperarCancelacion })
     if (final.estado === 'descartado') return resultado(409, final, { error: MENSAJES.descartado })
+    if (abierto(final)) {
+      return resultado(409, final, { error: cancelacion?.error ?? MENSAJES.noCancelo })
+    }
     return resultado(200, final, forzado ? { aviso: MENSAJES.avisoSinVerificar } : {})
   }
 
@@ -421,7 +501,7 @@ export function crearResolver({
     const c = await repo.leerCobro(id)
     if (!c) return noEncontrado()
     if (c.estado === 'descartado') return resultado(200, c)
-    return resultado(409, c, { error: MENSAJES.noDescartable })
+    return resultado(409, c, { error: c.sin_verificar ? MENSAJES.noDescartableSinVerificar : MENSAJES.noDescartable })
   }
 
   async function tomar({ id, dispositivo, forzar }) {

@@ -166,7 +166,7 @@ function repoMemoria({ conexiones = [] } = {}) {
     async descartarCobro(id, dispositivo) {
       await turno()
       const c = tabla.get(id)
-      if (!c || c.estado !== 'acreditado' || c.registrado_en !== null) return null
+      if (!c || c.estado !== 'acreditado' || c.registrado_en !== null || c.sin_verificar) return null
       if (!(c.registra === null || (dispositivo && c.registra === dispositivo))) return null
       c.estado = 'descartado'
       return copia(c)
@@ -187,6 +187,7 @@ function mpFalso(usuarios) {
   const revocados = new Set()
   const sobre = {}
   const llamadas = []
+  const busquedas = []
   let n = 0
   const copia = (o) => structuredClone(o)
 
@@ -220,6 +221,15 @@ function mpFalso(usuarios) {
     if (!usuario || revocados.has(l.token)) return [401, { message: 'unauthorized' }]
     if (l.clave === 'GET /users/me') return [200, { id: Number(usuario) }]
     if (l.clave === 'POST /v1/orders') return crearOrder(l, usuario)
+    // Búsqueda (GET /v1/orders): fechas obligatorias, filtra por referencia.
+    if (l.clave === 'GET /v1/orders') {
+      if (!l.query.get('begin_date') || !l.query.get('end_date')) return [400, { errors: [{ code: 'required_search_params' }] }]
+      busquedas.push(Object.fromEntries(l.query))
+      const ref = l.query.get('external_reference')
+      const data = [...orders.values()]
+        .filter((o) => String(o.user_id) === usuario && (!ref || o.external_reference === ref)).map(copia)
+      return [200, { data, paging: { total: String(data.length), total_pages: '1', offset: '0', limit: '20' } }]
+    }
     const order = orders.get(l.orderId)
     if (!order || String(order.user_id) !== usuario) return [404, { message: 'not found' }]
     if (l.clave === 'GET /v1/orders/:id') return [200, copia(order)]
@@ -247,7 +257,7 @@ function mpFalso(usuarios) {
     const orderId = /^\/v1\/orders\/([^/]+)/.exec(u.pathname)?.[1]
     const ruta = orderId ? u.pathname.replace(orderId, ':id') : u.pathname
     const l = {
-      metodo, ruta: u.pathname, clave: `${metodo} ${ruta}`, orderId, headers,
+      metodo, ruta: u.pathname, clave: `${metodo} ${ruta}`, orderId, headers, query: u.searchParams,
       token: (headers.Authorization || '').replace(/^Bearer /, ''),
       body: init.body ? JSON.parse(init.body) : undefined,
     }
@@ -264,7 +274,7 @@ function mpFalso(usuarios) {
     Object.assign(o.transactions.payments[0], { status, status_detail: detallePago }, extra)
   }
   return Object.assign(fetchImpl, {
-    orders, llamadas, sobre, revocados,
+    orders, llamadas, sobre, revocados, busquedas,
     pagar: (id, extra) => cambiar(id, 'processed', 'accredited', extra),
     aTerminal: (id) => cambiar(id, 'at_terminal', 'at_terminal'),
     vencer: (id) => cambiar(id, 'expired', 'expired'),
@@ -725,8 +735,9 @@ test('creando sin order vencido hace rato: un cobro nuevo lo libera en vez de qu
 
 test('creando liberado: si después llega el pago por el aviso, queda acreditado y tardío', async () => {
   const ctx = escenario()
-  // La order se creó pero la respuesta nunca llegó.
+  // La order se creó pero la respuesta nunca llegó, y la búsqueda no está disponible.
   ctx.f.sobre['POST /v1/orders'] = (_l, seguir) => { seguir(); throw new TypeError('fetch failed') }
+  ctx.f.sobre['GET /v1/orders'] = () => [405, {}]
   const cobro = (await ctx.cobros(pedidoQr())).cuerpo.cobro
   ctx.pasar(30 * MIN)
   await accion(ctx, 'verificar', cobro)
@@ -1194,6 +1205,217 @@ test('config: con un cobro abierto no se cambia la caja ni el posnet de esa cuen
 })
 
 // ---------------------------------------------------------------------------
+// Ronda de arreglos 1
+// ---------------------------------------------------------------------------
+const AVISO_NO_ENCONTRADO = /actividad de Mercado Pago/
+
+test('descartar: un sin verificar que después se pagó no se descarta, ni libre ni del que lo tomó', async () => {
+  const ctx = escenario()
+  const cobro = await crearQr(ctx)
+  const id = orderDe(ctx, cobro)
+  await accion(ctx, 'sin_verificar', cobro) // la mercadería ya salió
+  ctx.f.pagar(id)
+  await accion(ctx, 'verificar', cobro)
+  assert.equal(ctx.fila(cobro.id).estado, 'acreditado')
+  assert.equal(ctx.fila(cobro.id).sin_verificar, true)
+
+  for (const dispositivo of [undefined, 'disp-2']) {
+    const r = await ctx.cobros({ accion: 'descartar', id: cobro.id, ...(dispositivo ? { dispositivo } : {}) })
+    assert.equal(r.status, 409)
+    assert.match(r.cuerpo.error, /sin verificar/)
+  }
+  // El que lo creó todavía puede tomarlo y registrarlo.
+  assert.deepEqual((await ctx.cobros({ accion: 'tomar', id: cobro.id, dispositivo: 'disp-1', forzar: false })).cuerpo, { ok: true })
+  // Ni siquiera el que lo tiene asignado (pudo registrarlo y cerrarse antes de avisar).
+  assert.equal((await ctx.cobros({ accion: 'descartar', id: cobro.id, dispositivo: 'disp-1' })).status, 409)
+  assert.equal(ctx.fila(cobro.id).estado, 'acreditado')
+})
+
+test('sin_verificar: si Mercado Pago se niega a cancelar y la order sigue viva, no cambia nada', async () => {
+  for (const pedido of [pedidoPoint(), pedidoQr()]) {
+    const ctx = escenario()
+    const cobro = (await ctx.cobros(pedido)).cuerpo.cobro
+    const id = orderDe(ctx, cobro)
+    if (pedido.via === 'point') ctx.f.aTerminal(id)
+    ctx.f.sobre['POST /v1/orders/:id/cancel'] = () => [409, { errors: [{ code: 'cannot_cancel_order' }] }]
+    const r = await accion(ctx, 'sin_verificar', cobro)
+    assert.equal(r.status, 409, pedido.via)
+    assert.ok(r.cuerpo.error)
+    assert.equal(r.cuerpo.aviso, undefined)
+    assert.equal(ctx.fila(cobro.id).estado, 'pendiente')
+    assert.equal(ctx.fila(cobro.id).sin_verificar, false)
+  }
+})
+
+test('sin_verificar: si se niega a cancelar y después no responde la consulta, tampoco fuerza nada', async () => {
+  const ctx = escenario()
+  const cobro = await crearQr(ctx)
+  ctx.f.sobre['POST /v1/orders/:id/cancel'] = () => [409, {}]
+  ctx.f.sobre['GET /v1/orders/:id'] = caida
+  const r = await accion(ctx, 'sin_verificar', cobro)
+  assert.equal(r.status, 409)
+  assert.equal(ctx.fila(cobro.id).estado, 'pendiente')
+})
+
+// Un cobro que quedó en 'creando': la order se creó pero la respuesta se perdió.
+async function creandoPerdido(ctx, { crearOrder = true } = {}) {
+  ctx.f.sobre['POST /v1/orders'] = crearOrder
+    ? (_l, seguir) => { seguir(); throw new TypeError('fetch failed') }
+    : caida
+  const cobro = (await ctx.cobros(pedidoQr())).cuerpo.cobro
+  delete ctx.f.sobre['POST /v1/orders']
+  return cobro
+}
+
+test('creando vencido: busca la order por la referencia, sin volver a pedirla, y la vincula', async () => {
+  const ctx = escenario()
+  const cobro = await creandoPerdido(ctx)
+  const [orderId] = ctx.f.orders.keys()
+  ctx.pasar(30 * MIN)
+  const r = await accion(ctx, 'verificar', cobro)
+  assert.equal(ctx.f.de('POST /v1/orders').length, 1)
+  const [busqueda] = ctx.f.busquedas
+  assert.equal(busqueda.external_reference, cobro.id)
+  assert.match(busqueda.begin_date, /^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ$/)
+  assert.match(busqueda.end_date, /^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ$/)
+  assert.ok(Date.parse(busqueda.begin_date) <= AHORA.getTime())
+  assert.ok(Date.parse(busqueda.end_date) <= ctx.ahora.getTime())
+  assert.equal(ctx.f.de('GET /v1/orders').length, 1)
+  assert.equal(ctx.f.de('GET /v1/orders').at(-1).token, 'acceso-a')
+  // Sigue viva: no se libera en silencio.
+  assert.equal(ctx.fila(cobro.id).order_id, orderId)
+  assert.equal(r.cuerpo.cobro.estado, 'pendiente')
+  assert.equal((await ctx.cobros(pedidoQr())).status, 409)
+
+  ctx.f.pagar(orderId)
+  assert.equal((await accion(ctx, 'verificar', cobro)).cuerpo.cobro.estado, 'acreditado')
+})
+
+test('creando vencido: lo encontrado se acredita solo con la consulta de esa order', async () => {
+  const ctx = escenario()
+  const cobro = await creandoPerdido(ctx)
+  const [orderId] = ctx.f.orders.keys()
+  ctx.f.pagar(orderId)
+  // La búsqueda dice pagada, la consulta de la order no.
+  ctx.f.sobre['GET /v1/orders/:id'] = (_l, seguir) => {
+    const [status, order] = seguir()
+    return [status, { ...order, status: 'created', transactions: { payments: [{ ...order.transactions.payments[0], status_detail: 'ready_to_process' }] } }]
+  }
+  ctx.pasar(30 * MIN)
+  const r = await accion(ctx, 'verificar', cobro)
+  assert.equal(ctx.f.de('GET /v1/orders/:id').length, 1)
+  assert.equal(r.cuerpo.cobro.estado, 'pendiente')
+})
+
+test('creando vencido: una order de otro usuario o con otra referencia no se acepta', async () => {
+  for (const cambio of [{ user_id: 555 }, { external_reference: '00000000-0000-4000-8000-000000000000' }]) {
+    const ctx = escenario()
+    const cobro = await creandoPerdido(ctx, { crearOrder: false })
+    ctx.f.sobre['GET /v1/orders'] = () => [200, {
+      data: [{ id: 'ORD0X', external_reference: cobro.id, user_id: 999, status: 'processed', ...cambio }],
+      paging: { total: '1' },
+    }]
+    ctx.pasar(30 * MIN)
+    await accion(ctx, 'verificar', cobro)
+    assert.equal(ctx.fila(cobro.id).order_id, null, JSON.stringify(cambio))
+    assert.equal(ctx.fila(cobro.id).estado, 'vencido')
+  }
+})
+
+test('creando vencido: sin resultados se libera como antes', async () => {
+  const ctx = escenario()
+  const cobro = await creandoPerdido(ctx, { crearOrder: false })
+  ctx.pasar(30 * MIN)
+  assert.equal((await accion(ctx, 'verificar', cobro)).cuerpo.cobro.estado, 'vencido')
+  assert.equal(ctx.f.busquedas.length, 1)
+})
+
+test('creando vencido: si la búsqueda no responde no se libera, salvo pasado el tope', async () => {
+  for (const respuestaBusqueda of [caida, () => [503, {}], () => [429, {}], () => [500, {}]]) {
+    const ctx = escenario()
+    const cobro = await creandoPerdido(ctx, { crearOrder: false })
+    ctx.f.sobre['GET /v1/orders'] = respuestaBusqueda
+    ctx.pasar(30 * MIN)
+    assert.equal((await accion(ctx, 'verificar', cobro)).cuerpo.cobro.estado, 'creando')
+    assert.equal((await ctx.cobros(pedidoQr())).status, 409)
+    ctx.pasar(30 * MIN) // 50 minutos pasado expira_en: todavía no
+    assert.equal((await accion(ctx, 'verificar', cobro)).cuerpo.cobro.estado, 'creando')
+    ctx.pasar(11 * MIN) // 61 minutos pasado expira_en: pasó el tope
+    assert.equal((await accion(ctx, 'verificar', cobro)).cuerpo.cobro.estado, 'vencido')
+  }
+})
+
+test('creando vencido: si la búsqueda no existe o responde algo raro, se libera como antes', async () => {
+  for (const respuestaBusqueda of [() => [400, {}], () => [404, {}], () => [405, {}], () => [200, {}], () => [200, { results: [] }]]) {
+    const ctx = escenario()
+    const cobro = await creandoPerdido(ctx)
+    ctx.f.sobre['GET /v1/orders'] = respuestaBusqueda
+    ctx.pasar(30 * MIN)
+    assert.equal((await accion(ctx, 'verificar', cobro)).cuerpo.cobro.estado, 'vencido')
+  }
+})
+
+test('verificar un cerrado sin order: la búsqueda lo recupera y un pago tardío queda tardío', async () => {
+  const ctx = escenario()
+  const cobro = await creandoPerdido(ctx)
+  const [orderId] = ctx.f.orders.keys()
+  ctx.f.sobre['GET /v1/orders'] = () => [503, {}]
+  ctx.pasar(80 * MIN) // pasado el tope: se libera sin saber
+  assert.equal((await accion(ctx, 'verificar', cobro)).cuerpo.cobro.estado, 'vencido')
+  delete ctx.f.sobre['GET /v1/orders']
+
+  ctx.f.pagar(orderId)
+  const r = await accion(ctx, 'verificar', cobro)
+  assert.equal(r.cuerpo.cobro.estado, 'acreditado')
+  assert.equal(r.cuerpo.cobro.tardio, true)
+  assert.equal(ctx.fila(cobro.id).order_id, orderId)
+})
+
+test('verificar un cerrado sin order: si no aparece lo dice y pide revisar la actividad', async () => {
+  const ctx = escenario()
+  const cobro = await creandoPerdido(ctx, { crearOrder: false })
+  ctx.pasar(30 * MIN)
+  await accion(ctx, 'verificar', cobro) // vencido
+  const r = await accion(ctx, 'verificar', cobro)
+  assert.equal(r.status, 200)
+  assert.equal(r.cuerpo.cobro.estado, 'vencido')
+  assert.match(r.cuerpo.aviso, AVISO_NO_ENCONTRADO)
+
+  ctx.f.sobre['GET /v1/orders'] = caida
+  const sinRespuesta = await accion(ctx, 'verificar', cobro)
+  assert.equal(sinRespuesta.status, 502)
+  assert.equal(sinRespuesta.cuerpo.cobro.estado, 'vencido')
+
+  ctx.f.sobre['GET /v1/orders'] = () => [404, {}]
+  assert.match((await accion(ctx, 'verificar', cobro)).cuerpo.aviso, AVISO_NO_ENCONTRADO)
+})
+
+test('verificar un fallido sin order también busca, y un descartado no', async () => {
+  const ctx = escenario()
+  ctx.f.sobre['POST /v1/orders'] = () => [400, {}]
+  const cobro = (await ctx.cobros(pedidoQr())).cuerpo.cobro
+  assert.equal(cobro.estado, 'fallido')
+  const r = await accion(ctx, 'verificar', cobro)
+  assert.match(r.cuerpo.aviso, AVISO_NO_ENCONTRADO)
+  assert.equal(ctx.f.busquedas.length, 1)
+})
+
+test('cancelar un creando vencido cuya order aparece la cancela', async () => {
+  const ctx = escenario()
+  const cobro = await creandoPerdido(ctx)
+  ctx.pasar(12 * MIN)
+  const r = await accion(ctx, 'cancelar', cobro)
+  assert.equal(r.cuerpo.cobro.estado, 'cancelado')
+  assert.equal([...ctx.f.orders.values()][0].status, 'canceled')
+})
+
+test('repo: descartar exige que no sea sin verificar', async () => {
+  const db = clienteFalso({ data: null, error: null })
+  await crearRepo(db).descartarCobro(ID, null)
+  assert.ok(db.pasos.some((p) => p[0] === 'is' && p[1] === 'sin_verificar' && p[2] === false))
+})
+
+// ---------------------------------------------------------------------------
 // Repositorio real: las condiciones que arma sobre supabase-js
 // ---------------------------------------------------------------------------
 function clienteFalso(respuestaDb = { data: [], error: null }) {
@@ -1279,7 +1501,8 @@ test('repo: tomar llama a mp_tomar_registro; registrado y descartar son updates 
   const desc = clienteFalso({ data: null, error: null })
   await crearRepo(desc).descartarCobro(ID, 'disp-1')
   assert.deepEqual(desc.pasos.filter((p) => !['from', 'update', 'select', 'maybeSingle'].includes(p[0])), [
-    ['eq', 'id', ID], ['eq', 'estado', 'acreditado'], ['is', 'registrado_en', null], ['or', 'registra.is.null,registra.eq.disp-1'],
+    ['eq', 'id', ID], ['eq', 'estado', 'acreditado'], ['is', 'registrado_en', null], ['is', 'sin_verificar', false],
+    ['or', 'registra.is.null,registra.eq.disp-1'],
   ])
   assert.equal(desc.pasos.find((p) => p[0] === 'update')[1].estado, 'descartado')
   const libre = clienteFalso({ data: null, error: null })

@@ -135,6 +135,7 @@ export function crearRepo(db) {
         .maybeSingle()),
 
     // Un acreditado sin registrar, libre o asignado a ese mismo dispositivo.
+    // Nunca uno sin verificar: la mercadería ya salió y la venta se registra.
     async descartarCobro(id, dispositivo) {
       if (dispositivo !== null && !ID_DISPOSITIVO.test(dispositivo ?? '')) {
         throw new Error('Dispositivo inválido en descartarCobro')
@@ -143,6 +144,7 @@ export function crearRepo(db) {
         .eq('id', id)
         .eq('estado', 'acreditado')
         .is('registrado_en', null)
+        .is('sin_verificar', false)
       // ID_DISPOSITIVO no deja pasar caracteres con significado en el filtro.
       consulta = dispositivo === null
         ? consulta.is('registra', null)
