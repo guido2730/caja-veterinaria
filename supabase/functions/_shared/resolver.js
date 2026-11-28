@@ -69,6 +69,8 @@ const MENSAJES = Object.freeze({
   descartado: 'Ese cobro ya se descartó.',
   noDescartable: 'Ese cobro no se puede descartar.',
   noDescartableSinVerificar: 'Ese cobro se registró sin verificar y la mercadería ya salió: no se puede descartar. Registralo con "Registrar acá".',
+  ordenViva: 'Mercado Pago todavía permite pagar este cobro aunque acá figure cerrado. Cancelalo o revisalo en Mercado Pago antes de cobrar de otra forma.',
+  previoPagado: 'El cobro anterior de esta cuenta se pagó en Mercado Pago. Revisalo antes de volver a cobrar.',
   noEncontradaEnMp: 'No encontramos ese cobro en Mercado Pago. Revisá la actividad de Mercado Pago antes de cobrar de otra forma.',
   noRegistrable: 'Ese cobro no está asignado para registrarse.',
   sinCaja: 'Esa cuenta no tiene una caja QR elegida.',
@@ -202,6 +204,7 @@ export function crearResolver({
   const iso = () => ahora().toISOString()
   const abierto = (c) => ESTADOS_ABIERTOS.includes(c.estado)
   const sinOrder = (c) => c.estado === 'creando' && c.order_id == null
+  const cerradoSinPagar = (c) => ['cancelado', 'vencido', 'fallido'].includes(c.estado)
   const vence = (c) => Date.parse(c.expira_en)
   const resultado = (status, cobro, extra = {}) => ({ status, cobro, ...extra })
   const noEncontrado = () => resultado(404, null, { error: MENSAJES.noEncontrado })
@@ -277,6 +280,10 @@ export function crearResolver({
     const sinAcreditar = final.estado !== 'acreditado' && final.estado !== 'descartado'
     if (estadoDesdeOrder(order) === 'acreditado' && sinAcreditar && !ordenCoincide(order, final)) {
       return resultado(409, final, { error: MENSAJES.noCoincide })
+    }
+    // Acá figura cerrado pero la order se puede pagar todavía.
+    if (cerradoSinPagar(final) && ESTADOS_ABIERTOS.includes(estadoDesdeOrder(order))) {
+      return resultado(200, final, { aviso: MENSAJES.ordenViva })
     }
     return resultado(200, final)
   }
@@ -423,7 +430,8 @@ export function crearResolver({
       idempotencia: crypto.randomUUID(), headers,
     })
     if (r.status === 202) {
-      return resultado(200, await cambiar(c, (a) => (a.estado === 'pendiente' ? { estado: 'cancelando' } : null)))
+      const final = await cambiar(c, (a) => (a.estado === 'pendiente' ? { estado: 'cancelando' } : null))
+      return resultado(200, final, { cancelacionPedida: true })
     }
     if (r.ok && esDelCobro(r.data, c)) return aplicar(c, r.data)
     if (revocado) return fallaMp(c, true)
@@ -439,9 +447,28 @@ export function crearResolver({
     return final
   }
 
+  // Un cobro cerrado (cancelado, vencido o fallido) cuya order sigue viva en
+  // Mercado Pago: se le pide la cancelación a la order. El cobro no cambia de
+  // estado salvo que la order resulte pagada (camino normal, con sus reglas de
+  // tardío). Mientras no se confirme que ya no se puede pagar, queda el aviso.
+  async function cancelarCerrado(c) {
+    const { s, falla } = await sesionDe(c)
+    if (falla) return { ...falla, aviso: MENSAJES.ordenViva }
+    const { order, falla: sinOrderLeida } = await consultar(c, s)
+    if (sinOrderLeida) return { ...sinOrderLeida, aviso: MENSAJES.ordenViva }
+    if (!ESTADOS_ABIERTOS.includes(estadoDesdeOrder(order))) return aplicar(c, order)
+    const r = await cancelarOrder(c, s)
+    const sigueSinPagar = r.cobro && cerradoSinPagar(r.cobro)
+    if (sigueSinPagar && !r.aviso && (r.status !== 200 || r.cancelacionPedida)) {
+      return { ...r, aviso: MENSAJES.ordenViva }
+    }
+    return r
+  }
+
   async function cancelar({ id }) {
     const c = await repo.leerCobro(id)
     if (!c) return noEncontrado()
+    if (cerradoSinPagar(c) && c.order_id != null) return cancelarCerrado(c)
     if (!abierto(c)) return resultado(200, c)
     if (sinOrder(c) && !(ms() < vence(c))) {
       const r = await creandoVencido(c)
@@ -571,7 +598,17 @@ export function crearResolver({
       // que ya se puede liberar, se libera y se prueba una vez más.
       const existente = await repo.leerCobroAbierto(v.cuenta, v.via)
       const liberable = existente && sinOrder(existente) && ms() > vence(existente) + LIBERAR_CREANDO_MS
-      if (liberable) await creandoVencido(existente)
+      if (liberable) {
+        const previo = await creandoVencido(existente)
+        // Al revisarlo apareció su order: si se pagó, no se cobra de nuevo sin
+        // revisarlo; si sigue viva, sigue ocupando el lugar.
+        if (previo.cobro?.estado === 'acreditado') {
+          return resultado(409, previo.cobro, { error: MENSAJES.previoPagado })
+        }
+        if (previo.cobro && abierto(previo.cobro)) {
+          return resultado(409, previo.cobro, { error: MENSAJES.yaAbierto })
+        }
+      }
       if (liberable || !existente) c = await repo.crearCobro(fila)
       if (!c) {
         const actual = (await repo.leerCobroAbierto(v.cuenta, v.via)) ?? existente

@@ -1409,6 +1409,127 @@ test('cancelar un creando vencido cuya order aparece la cancela', async () => {
   assert.equal([...ctx.f.orders.values()][0].status, 'canceled')
 })
 
+// ---------------------------------------------------------------------------
+// Ronda de arreglos 2
+// ---------------------------------------------------------------------------
+const AVISO_ORDEN_VIVA = /todavía permite pagar/
+
+// Cerrado a la fuerza con sin_verificar mientras la order (perdida) sigue viva.
+async function cerradoConOrderViva(ctx) {
+  const cobro = await creandoPerdido(ctx)
+  ctx.f.sobre['POST /v1/orders'] = caida
+  const sv = await accion(ctx, 'sin_verificar', cobro)
+  assert.equal(sv.cuerpo.cobro.estado, 'cancelado')
+  delete ctx.f.sobre['POST /v1/orders']
+  return cobro
+}
+
+test('verificar un cerrado cuya order sigue viva avisa que el cliente todavía puede pagar, también después', async () => {
+  const ctx = escenario()
+  const cobro = await cerradoConOrderViva(ctx)
+  const [orderId] = ctx.f.orders.keys()
+  const r = await accion(ctx, 'verificar', cobro)
+  assert.equal(r.status, 200)
+  assert.equal(r.cuerpo.cobro.estado, 'cancelado')
+  assert.equal(ctx.fila(cobro.id).order_id, orderId)
+  assert.match(r.cuerpo.aviso, AVISO_ORDEN_VIVA)
+  // La segunda vez va por order_id y avisa igual.
+  const otra = await accion(ctx, 'verificar', cobro)
+  assert.match(otra.cuerpo.aviso, AVISO_ORDEN_VIVA)
+  assert.equal(ctx.f.busquedas.length, 1)
+})
+
+test('cancelar un cerrado con la order viva la cancela en Mercado Pago sin cambiar sus marcas', async () => {
+  const ctx = escenario()
+  const cobro = await cerradoConOrderViva(ctx)
+  await accion(ctx, 'verificar', cobro)
+  const r = await accion(ctx, 'cancelar', cobro)
+  assert.equal(r.status, 200)
+  assert.equal(r.cuerpo.aviso, undefined)
+  assert.equal([...ctx.f.orders.values()][0].status, 'canceled')
+  const fila = ctx.fila(cobro.id)
+  assert.equal(fila.estado, 'cancelado')
+  assert.equal(fila.sin_verificar, true)
+  assert.equal(fila.tardio, false)
+  assert.equal((await accion(ctx, 'verificar', cobro)).cuerpo.aviso, undefined)
+})
+
+test('cancelar un cerrado con la order ya cerrada no pide nada a Mercado Pago', async () => {
+  const ctx = escenario()
+  const cobro = await crearQr(ctx)
+  ctx.f.vencer(orderDe(ctx, cobro))
+  await accion(ctx, 'verificar', cobro)
+  const r = await accion(ctx, 'cancelar', cobro)
+  assert.equal(r.status, 200)
+  assert.equal(r.cuerpo.cobro.estado, 'vencido')
+  assert.equal(r.cuerpo.aviso, undefined)
+  assert.equal(ctx.f.de('POST /v1/orders/:id/cancel').length, 0)
+})
+
+test('cancelar un cerrado con la order viva: si ya se pagó sigue el camino normal y queda tardío', async () => {
+  const ctx = escenario()
+  // Un vencido común (no sin verificar) con la order perdida y viva.
+  const cobro = await creandoPerdido(ctx)
+  const [orderId] = ctx.f.orders.keys()
+  ctx.f.sobre['GET /v1/orders'] = () => [405, {}]
+  ctx.pasar(30 * MIN)
+  await accion(ctx, 'verificar', cobro)
+  assert.equal(ctx.fila(cobro.id).estado, 'vencido')
+  delete ctx.f.sobre['GET /v1/orders']
+  assert.match((await accion(ctx, 'verificar', cobro)).cuerpo.aviso, AVISO_ORDEN_VIVA)
+
+  ctx.f.pagar(orderId)
+  const r = await accion(ctx, 'cancelar', cobro)
+  assert.equal(r.cuerpo.cobro.estado, 'acreditado')
+  assert.equal(r.cuerpo.cobro.tardio, true)
+  assert.equal(r.cuerpo.cobro.registra, null)
+})
+
+test('cancelar un cerrado con la order viva: si se niega, no responde o queda pedida, sigue el aviso', async () => {
+  const casos = [
+    ['niega', () => [409, { errors: [{ code: 'cannot_cancel_order' }] }]],
+    ['no responde', caida],
+    ['pedida (202)', () => [202, {}]],
+  ]
+  for (const [nombre, respuestaCancelar] of casos) {
+    const ctx = escenario()
+    const cobro = await cerradoConOrderViva(ctx)
+    await accion(ctx, 'verificar', cobro)
+    ctx.f.sobre['POST /v1/orders/:id/cancel'] = respuestaCancelar
+    const r = await accion(ctx, 'cancelar', cobro)
+    assert.match(r.cuerpo.aviso ?? '', AVISO_ORDEN_VIVA, nombre)
+    assert.equal(ctx.fila(cobro.id).estado, 'cancelado', nombre)
+    assert.equal(ctx.fila(cobro.id).sin_verificar, true, nombre)
+  }
+})
+
+test('crear: si al liberar un creando viejo resulta que se pagó, no abre otro cobro', async () => {
+  const ctx = escenario()
+  const viejo = await creandoPerdido(ctx)
+  const [orderId] = ctx.f.orders.keys()
+  ctx.f.pagar(orderId)
+  ctx.pasar(30 * MIN)
+  const r = await ctx.cobros(pedidoQr())
+  assert.equal(r.status, 409)
+  assert.equal(r.cuerpo.cobro.id, viejo.id)
+  assert.equal(r.cuerpo.cobro.estado, 'acreditado')
+  assert.match(r.cuerpo.error, /se pagó/)
+  assert.equal(ctx.f.orders.size, 1)
+  assert.equal(ctx.repo.tabla.size, 1)
+})
+
+test('crear: si al liberar un creando viejo aparece su order viva, no abre otro cobro', async () => {
+  const ctx = escenario()
+  const viejo = await creandoPerdido(ctx)
+  ctx.pasar(30 * MIN)
+  const r = await ctx.cobros(pedidoQr())
+  assert.equal(r.status, 409)
+  assert.equal(r.cuerpo.cobro.id, viejo.id)
+  assert.equal(r.cuerpo.cobro.estado, 'pendiente')
+  assert.equal(ctx.f.orders.size, 1)
+  assert.equal(ctx.repo.tabla.size, 1)
+})
+
 test('repo: descartar exige que no sea sin verificar', async () => {
   const db = clienteFalso({ data: null, error: null })
   await crearRepo(db).descartarCobro(ID, null)
