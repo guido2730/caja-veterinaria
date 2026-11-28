@@ -2,7 +2,8 @@
 #
 # verify_jwt = false no las deja abiertas: las que usa la pantalla comprueban el
 # usuario contra Supabase Auth (la clave pública no alcanza) y la vuelta de la
-# autorización exige un state propio, vigente y de un solo uso.
+# autorización exige un state propio, vigente y de un solo uso. El aviso de
+# Mercado Pago (mp-webhook) exige la firma con MP_CAJA_WEBHOOK_SECRET.
 
 [functions.mp-conectar]
 verify_jwt = false
@@ -11,4 +12,10 @@ verify_jwt = false
 verify_jwt = false
 
 [functions.mp-config]
+verify_jwt = false
+
+[functions.mp-cobros]
+verify_jwt = false
+
+[functions.mp-webhook]
 verify_jwt = false

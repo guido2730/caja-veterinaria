@@ -8,6 +8,7 @@
 //   ahora()         — opcional, para los tests
 
 import { atenderConectar, completarAutorizacion, destinoApp } from './conexion.js'
+import { atenderCobros, atenderWebhook, avisoFirmado } from './resolver.js'
 import { cifrar } from './seguridad.js'
 
 const CORS = Object.freeze({
@@ -21,6 +22,11 @@ const SECRETOS = [
   'MP_CAJA_CLIENT_ID', 'MP_CAJA_CLIENT_SECRET', 'MP_CAJA_CLAVE_CIFRADO', 'APP_URL',
 ]
 const SECRETOS_CON_SESION = [...SECRETOS, 'SUPABASE_ANON_KEY']
+// El aviso no vuelve a la app ni valida sesiones: no usa APP_URL ni la clave pública.
+const SECRETOS_AVISO = [
+  'SUPABASE_URL', 'SUPABASE_SERVICE_ROLE_KEY',
+  'MP_CAJA_CLIENT_ID', 'MP_CAJA_CLIENT_SECRET', 'MP_CAJA_CLAVE_CIFRADO', 'MP_CAJA_WEBHOOK_SECRET',
+]
 
 export function json(cuerpo, status = 200) {
   return new Response(JSON.stringify(cuerpo), {
@@ -48,7 +54,7 @@ function leerSecretos(leer, nombres) {
 
   const mal = []
   if (!esValido(() => cifrar('prueba', env.MP_CAJA_CLAVE_CIFRADO))) mal.push('MP_CAJA_CLAVE_CIFRADO')
-  if (!esValido(() => destinoApp(env.APP_URL, true))) mal.push('APP_URL')
+  if (nombres.includes('APP_URL') && !esValido(() => destinoApp(env.APP_URL, true))) mal.push('APP_URL')
   if (mal.length) return { error: `Está mal configurado el servidor: ${mal.join(', ')}.` }
   return { env }
 }
@@ -114,6 +120,41 @@ export async function servirConSesion(req, servidor, atender) {
 }
 
 export const servirConectar = (req, servidor) => servirConSesion(req, servidor, atenderConectar)
+export const servirCobros = (req, servidor) => servirConSesion(req, servidor, atenderCobros)
+
+// Aviso de Mercado Pago: POST sin sesión. Sin el secreto del aviso o con una
+// firma inválida responde 401 antes de mirar nada más. Una falla del servidor
+// responde 500 para que Mercado Pago lo reintente.
+export async function servirWebhook(req, servidor) {
+  if (req.method !== 'POST') return json({ error: 'Método no permitido.' }, 405)
+  const url = new URL(req.url)
+  const secreto = servidor.leer('MP_CAJA_WEBHOOK_SECRET')
+  if (!secreto) return json({ error: 'Falta configurar el servidor: MP_CAJA_WEBHOOK_SECRET.' }, 401)
+  if (!avisoFirmado(url.searchParams, req.headers, secreto)) {
+    return json({ error: 'El aviso no tiene una firma válida.' }, 401)
+  }
+  try {
+    const { env, error } = leerSecretos(servidor.leer, SECRETOS_AVISO)
+    if (error) return json({ error }, 500)
+    let cuerpo = null
+    try {
+      cuerpo = await req.json()
+    } catch {
+      cuerpo = null
+    }
+    const r = await atenderWebhook({ query: url.searchParams, headers: req.headers, cuerpo }, {
+      env,
+      repo: servidor.crearRepo(env),
+      fetchImpl: servidor.fetchImpl,
+      ahora: servidor.ahora?.() ?? new Date(),
+      reloj: servidor.reloj ?? Date.now,
+    })
+    return json(r.cuerpo, r.status)
+  } catch (e) {
+    anotar(e)
+    return json({ error: 'Algo falló en el servidor.' }, 500)
+  }
+}
 
 // Vuelta de la autorización: la abre el navegador, sin sesión. Siempre termina
 // en la app (APP_URL), con ?mp=ok o ?mp=error.

@@ -499,6 +499,8 @@ const CON_TOKEN = {
   },
 }
 
+const CAMBIAN_CAJA_O_POSNET = ['elegir_caja', 'crear_caja', 'modo_terminal']
+
 // { accion, cuenta?, ... }. Todas menos 'estado' necesitan `cuenta`.
 export async function atenderConfig(cuerpo, deps) {
   const accion = cuerpo?.accion
@@ -508,6 +510,11 @@ export async function atenderConfig(cuerpo, deps) {
   if (!conToken && accion !== 'desconectar') return falla(400, 'No se reconoce lo que se pidió.')
   if (!esCuenta(cuerpo.cuenta)) return cuentaInvalida()
   if (accion === 'desconectar') return desconectar(cuerpo.cuenta, deps)
+  // Un cobro abierto repite su pedido a Mercado Pago con la caja y el posnet
+  // de la cuenta: no pueden cambiar mientras tanto.
+  if (CAMBIAN_CAJA_O_POSNET.includes(accion) && await deps.repo.hayCobroAbierto(cuerpo.cuenta)) {
+    return falla(409, 'Hay un cobro pendiente en esa cuenta. Esperá a que termine o cancelalo antes de cambiar la caja o el posnet.')
+  }
 
   const sesionMp = await tokenDeCuenta(cuerpo.cuenta, deps)
   if (sesionMp.error) return fallaDeToken(sesionMp.error)

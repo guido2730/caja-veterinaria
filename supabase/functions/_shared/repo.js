@@ -4,6 +4,12 @@
 
 import { ESTADOS_ABIERTOS } from './caja-cobros.js'
 
+const CLAVE_REPETIDA = '23505'
+const REGISTRABLE = 'estado.eq.acreditado,sin_verificar.is.true'
+const LIMITE_LISTA = 200
+// Lo mismo que valida resolver.js: letras, números, guion y guion bajo.
+export const ID_DISPOSITIVO = /^[A-Za-z0-9_-]{1,64}$/
+
 export function crearRepo(db) {
   async function ejecutar(operacion, consulta) {
     const { data, error } = await consulta
@@ -11,6 +17,7 @@ export function crearRepo(db) {
     return data
   }
   const conexiones = () => db.from('mp_conexiones')
+  const cobros = () => db.from('mp_cobros')
 
   return {
     leerConexion: (cuenta) => ejecutar('leerConexion',
@@ -58,6 +65,89 @@ export function crearRepo(db) {
       const filas = await ejecutar('hayCobroAbierto',
         db.from('mp_cobros').select('id').eq('cuenta', cuenta).in('estado', ESTADOS_ABIERTOS).limit(1))
       return filas.length > 0
+    },
+
+    // Las cuentas conectadas con ese usuario de Mercado Pago (para el aviso).
+    cuentasDeUsuario: (mpUserId) => ejecutar('cuentasDeUsuario',
+      conexiones().select('cuenta').eq('mp_user_id', mpUserId)),
+
+    // ---------------------------------------------------------------------
+    // Cobros
+    // ---------------------------------------------------------------------
+    // -> la fila creada, o null si ya hay un cobro abierto en esa cuenta y vía
+    // (índice mp_cobros_abierto_unico).
+    async crearCobro(fila) {
+      const { data, error } = await cobros().insert(fila).select('*').single()
+      if (error?.code === CLAVE_REPETIDA) return null
+      if (error) throw new Error(`Error de base de datos en crearCobro (${error.code || 'sin código'})`)
+      return data
+    },
+
+    leerCobro: (id) => ejecutar('leerCobro', cobros().select('*').eq('id', id).maybeSingle()),
+
+    leerCobroPorOrder: (orderId) => ejecutar('leerCobroPorOrder',
+      cobros().select('*').eq('order_id', orderId).maybeSingle()),
+
+    leerCobroAbierto: (cuenta, via) => ejecutar('leerCobroAbierto',
+      cobros().select('*').eq('cuenta', cuenta).eq('via', via).in('estado', ESTADOS_ABIERTOS).maybeSingle()),
+
+    // Compare-and-swap: cambia la fila solo si cada columna de `antes` sigue
+    // con ese valor. -> la fila nueva, o null si otro la cambió antes.
+    cambiarCobro(id, antes, cambios) {
+      let consulta = cobros().update({ ...cambios, updated_at: new Date().toISOString() }).eq('id', id)
+      for (const [columna, valor] of Object.entries(antes)) {
+        consulta = valor === null || typeof valor === 'boolean'
+          ? consulta.is(columna, valor)
+          : consulta.eq(columna, valor)
+      }
+      return ejecutar('cambiarCobro', consulta.select('*').maybeSingle())
+    },
+
+    // Abiertos, más los acreditados o sin verificar que falta registrar.
+    async listarCobrosVisibles() {
+      const [abiertos, sinRegistrar] = await Promise.all([
+        ejecutar('listarCobrosVisibles', cobros().select('*')
+          .in('estado', ESTADOS_ABIERTOS).order('created_at').limit(LIMITE_LISTA)),
+        ejecutar('listarCobrosVisibles', cobros().select('*')
+          .is('registrado_en', null).neq('estado', 'descartado').or(REGISTRABLE)
+          .order('created_at').limit(LIMITE_LISTA)),
+      ])
+      const porId = new Map([...abiertos, ...sinRegistrar].map((c) => [c.id, c]))
+      return [...porId.values()]
+    },
+
+    // mp_tomar_registro (cobro-mp.sql) decide todo en un solo update.
+    async tomarRegistro(id, dispositivo, forzar) {
+      const ok = await ejecutar('tomarRegistro',
+        db.rpc('mp_tomar_registro', { p_cobro: id, p_dispositivo: dispositivo, p_forzar: forzar }))
+      return ok === true
+    },
+
+    // Solo si alguien lo tiene asignado y sigue pudiendo registrarse.
+    marcarRegistrado: (id, ahoraIso) => ejecutar('marcarRegistrado',
+      cobros().update({ registrado_en: ahoraIso, updated_at: new Date().toISOString() })
+        .eq('id', id)
+        .is('registrado_en', null)
+        .not('registra', 'is', null)
+        .neq('estado', 'descartado')
+        .or(REGISTRABLE)
+        .select('*')
+        .maybeSingle()),
+
+    // Un acreditado sin registrar, libre o asignado a ese mismo dispositivo.
+    async descartarCobro(id, dispositivo) {
+      if (dispositivo !== null && !ID_DISPOSITIVO.test(dispositivo ?? '')) {
+        throw new Error('Dispositivo inválido en descartarCobro')
+      }
+      let consulta = cobros().update({ estado: 'descartado', updated_at: new Date().toISOString() })
+        .eq('id', id)
+        .eq('estado', 'acreditado')
+        .is('registrado_en', null)
+      // ID_DISPOSITIVO no deja pasar caracteres con significado en el filtro.
+      consulta = dispositivo === null
+        ? consulta.is('registra', null)
+        : consulta.or(`registra.is.null,registra.eq.${dispositivo}`)
+      return ejecutar('descartarCobro', consulta.select('*').maybeSingle())
     },
   }
 }
