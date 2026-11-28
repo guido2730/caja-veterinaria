@@ -18,18 +18,20 @@ export function crearRepo(db) {
 
     // Sin las columnas de tokens: es lo que alimenta a la pantalla.
     listarConexiones: () => ejecutar('listarConexiones',
-      conexiones().select('cuenta, requiere_reconectar, external_pos_id, pos_nombre, qr_imagen, terminal_id')),
+      conexiones().select(
+        'cuenta, vence_en, requiere_reconectar, external_pos_id, pos_nombre, qr_imagen, terminal_id')),
 
     // Las columnas que no vienen en `fila` no se modifican.
     async guardarConexion(fila) {
       await ejecutar('guardarConexion', conexiones().upsert(fila, { onConflict: 'cuenta' }))
     },
 
-    // Con `refreshAnterior`, solo si el refresh token guardado sigue siendo ese.
-    // -> true si cambió la fila.
-    async actualizarConexion(cuenta, cambios, { refreshAnterior } = {}) {
+    // Con `refreshAnterior` o `accesoAnterior` (los valores cifrados), solo si ese
+    // token guardado sigue siendo el mismo. -> true si cambió la fila.
+    async actualizarConexion(cuenta, cambios, { refreshAnterior, accesoAnterior } = {}) {
       let consulta = conexiones().update(cambios).eq('cuenta', cuenta)
       if (refreshAnterior !== undefined) consulta = consulta.eq('refresh_token_cifrado', refreshAnterior)
+      if (accesoAnterior !== undefined) consulta = consulta.eq('access_token_cifrado', accesoAnterior)
       const filas = await ejecutar('actualizarConexion', consulta.select('cuenta'))
       return filas.length > 0
     },

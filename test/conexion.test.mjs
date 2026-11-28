@@ -9,6 +9,7 @@ import {
   atenderConectar, atenderConfig, completarAutorizacion, destinoApp, esCuenta,
   necesitaRenovar, tokenDeCuenta,
 } from '../supabase/functions/_shared/conexion.js'
+import * as conexion from '../supabase/functions/_shared/conexion.js'
 import { servirCallback, servirConSesion, usuarioDeSesion } from '../supabase/functions/_shared/http.js'
 import { crearRepo } from '../supabase/functions/_shared/repo.js'
 import { cifrar, descifrar, nuevoState } from '../supabase/functions/_shared/seguridad.js'
@@ -59,10 +60,11 @@ function repoMemoria({ conexiones = [], cobrosAbiertos = [] } = {}) {
       this.escrituras.push(['guardar', fila.cuenta])
       filas.set(fila.cuenta, { ...filas.get(fila.cuenta), ...fila })
     },
-    async actualizarConexion(cuenta, cambios, { refreshAnterior } = {}) {
+    async actualizarConexion(cuenta, cambios, { refreshAnterior, accesoAnterior } = {}) {
       const f = filas.get(cuenta)
       if (!f) return false
       if (refreshAnterior !== undefined && f.refresh_token_cifrado !== refreshAnterior) return false
+      if (accesoAnterior !== undefined && f.access_token_cifrado !== accesoAnterior) return false
       this.escrituras.push(['actualizar', cuenta, Object.keys(cambios)])
       Object.assign(f, cambios)
       return true
@@ -570,9 +572,6 @@ test('listar_cajas: una falla o una respuesta rara no se toma como lista vacía'
     assert.equal(r.status, 502)
     assert.ok(r.cuerpo.error)
   }
-  const r401 = await config({ accion: 'listar_cajas', cuenta: 'a' }, repo, fetchFalso({ 'GET /pos': [401, {}] }))
-  assert.equal(r401.status, 409)
-  assert.equal(r401.cuerpo.codigo, 'reconectar')
 })
 
 test('elegir_caja: guarda solo una caja de la lista de esa cuenta', async () => {
@@ -734,6 +733,126 @@ test('desconectar: con un cobro abierto responde 409 y no borra', async () => {
   assert.ok(repo.filas.has('a'))
   assert.deepEqual(await config({ accion: 'desconectar', cuenta: 'b' }, repo), { status: 200, cuerpo: { ok: true } })
   assert.equal(repo.filas.has('b'), false)
+})
+
+// ---------------------------------------------------------------------------
+// Permiso revocado
+// ---------------------------------------------------------------------------
+const RECHAZO = [401, { message: 'invalid access token' }]
+const PEDIDOS_CON_401 = {
+  'listar_cajas': [{ accion: 'listar_cajas' }, { 'GET /pos': RECHAZO }],
+  'elegir_caja': [{ accion: 'elegir_caja', external_pos_id: 'CAJA1' }, { 'GET /pos': RECHAZO }],
+  'crear_caja (sucursal)': [{ accion: 'crear_caja', crear: DATOS_CAJA }, { 'POST /users/999/stores': RECHAZO }],
+  'crear_caja (caja)': [
+    { accion: 'crear_caja', crear: DATOS_CAJA },
+    { 'POST /users/999/stores': SUCURSAL, 'POST /v2/pos': RECHAZO },
+  ],
+  'listar_terminales': [{ accion: 'listar_terminales' }, { 'GET /terminals/v1/list': RECHAZO }],
+  'modo_terminal (lista)': [
+    { accion: 'modo_terminal', terminal_id: 'T1', modo: 'PDV' }, { 'GET /terminals/v1/list': RECHAZO },
+  ],
+  'modo_terminal (cambio)': [{ accion: 'modo_terminal', terminal_id: 'T1', modo: 'PDV' }, rutasTerminal(RECHAZO)],
+}
+
+for (const [nombre, [cuerpo, rutas]] of Object.entries(PEDIDOS_CON_401)) {
+  test(`permiso revocado en ${nombre}: se confirma, se marca y estado pide reconectar`, async () => {
+    const repo = repoMemoria({ conexiones: [conexionDe('a')] })
+    const f = fetchFalso({ ...rutas, 'GET /users/me': RECHAZO })
+    const r = await config({ ...cuerpo, cuenta: 'a' }, repo, f)
+    assert.equal(r.status, 409)
+    assert.equal(r.cuerpo.codigo, 'reconectar')
+    assert.equal(repo.filas.get('a').requiere_reconectar, true)
+    assert.equal(f.llamadas.at(-1).ruta, '/users/me')
+    assert.equal(f.llamadas.at(-1).headers.Authorization, 'Bearer acceso-viejo')
+    assert.equal((await config({ accion: 'estado' }, repo)).cuerpo.cuentas.a.reconectar, true)
+  })
+
+  test(`401 solo en ${nombre}: si /users/me responde bien no se marca`, async () => {
+    const repo = repoMemoria({ conexiones: [conexionDe('a')] })
+    const f = fetchFalso({ ...rutas, 'GET /users/me': [200, { id: 999 }] })
+    const r = await config({ ...cuerpo, cuenta: 'a' }, repo, f)
+    assert.equal(r.status, 502)
+    assert.equal(r.cuerpo.codigo, undefined)
+    assert.equal(repo.filas.get('a').requiere_reconectar, false)
+    assert.equal(f.llamadas.filter((l) => l.ruta === '/users/me').length, 1)
+  })
+}
+
+test('permiso revocado: si la confirmación falla por algo transitorio no marca nada', async () => {
+  for (const confirmacion of [caida, [500, {}], [429, {}], [403, {}]]) {
+    const repo = repoMemoria({ conexiones: [conexionDe('a')] })
+    const f = fetchFalso({ 'GET /pos': RECHAZO, 'GET /users/me': confirmacion })
+    const r = await config({ accion: 'listar_cajas', cuenta: 'a' }, repo, f)
+    assert.equal(r.status, 502)
+    assert.deepEqual(repo.escrituras, [])
+  }
+})
+
+test('permiso revocado: otras fallas no disparan la confirmación', async () => {
+  for (const respuesta of [caida, [403, {}], [500, {}]]) {
+    const f = fetchFalso({ 'GET /pos': respuesta })
+    await config({ accion: 'listar_cajas', cuenta: 'a' }, repoMemoria({ conexiones: [conexionDe('a')] }), f)
+    assert.deepEqual(f.llamadas.map((l) => l.ruta), ['/pos'])
+  }
+})
+
+const reconexion = () => ({
+  access_token_cifrado: cifrar('acceso-reconectado', CLAVE),
+  refresh_token_cifrado: cifrar('renovar-reconectado', CLAVE),
+})
+
+test('confirmarRevocacion: true solo si marcó la cuenta', async () => {
+  const repo = repoMemoria({ conexiones: [conexionDe('a')] })
+  const f = fetchFalso({ 'GET /users/me': RECHAZO })
+  assert.equal(await conexion.confirmarRevocacion('a', 'acceso-viejo', deps(repo, f)), true)
+  assert.equal(repo.filas.get('a').requiere_reconectar, true)
+})
+
+test('confirmarRevocacion: no pisa una reconexión hecha mientras se confirmaba', async () => {
+  const repo = repoMemoria({ conexiones: [conexionDe('a')] })
+  const f = fetchFalso({
+    'GET /users/me': () => {
+      Object.assign(repo.filas.get('a'), reconexion())
+      return RECHAZO
+    },
+  })
+  assert.equal(await conexion.confirmarRevocacion('a', 'acceso-viejo', deps(repo, f)), false)
+  assert.equal(repo.filas.get('a').requiere_reconectar, false)
+})
+
+test('confirmarRevocacion: la marca queda condicionada al token que se leyó', async () => {
+  const repo = repoMemoria({ conexiones: [conexionDe('a')] })
+  const leer = repo.leerConexion.bind(repo)
+  // La reconexión entra justo entre la lectura y la escritura.
+  repo.leerConexion = async (cuenta) => {
+    const fila = await leer(cuenta)
+    Object.assign(repo.filas.get(cuenta), reconexion())
+    return fila
+  }
+  const f = fetchFalso({ 'GET /users/me': RECHAZO })
+  assert.equal(await conexion.confirmarRevocacion('a', 'acceso-viejo', deps(repo, f)), false)
+  assert.equal(repo.filas.get('a').requiere_reconectar, false)
+})
+
+test('confirmarRevocacion: nunca lanza y no marca ante cuenta inválida, sin fila o sin base', async () => {
+  const f = fetchFalso({ 'GET /users/me': RECHAZO })
+  assert.equal(await conexion.confirmarRevocacion('k', 'acceso-viejo', deps(repoMemoria(), f)), false)
+  assert.equal(f.llamadas.length, 0)
+  assert.equal(await conexion.confirmarRevocacion('a', 'acceso-viejo', deps(repoMemoria(), f)), false)
+  const rota = { leerConexion: async () => { throw new Error('sin base') } }
+  assert.equal(await conexion.confirmarRevocacion('a', 'acceso-viejo', deps(rota, f)), false)
+})
+
+test('estado: un permiso vencido o sin fecha pide reconectar', async () => {
+  const repo = repoMemoria({
+    conexiones: [
+      conexionDe('a', { dias: -1 }), conexionDe('b', { vence_en: null }),
+      conexionDe('c', { vence_en: AHORA.toISOString() }), conexionDe('d', { dias: 1 }),
+    ],
+  })
+  const { cuentas } = (await config({ accion: 'estado' }, repo)).cuerpo
+  assert.deepEqual([...'abcde'].map((c) => cuentas[c].reconectar), [true, true, true, false, false])
+  assert.deepEqual(repo.escrituras, [])
 })
 
 // ---------------------------------------------------------------------------
@@ -916,10 +1035,20 @@ test('repo: la renovación actualiza solo si el refresh token sigue siendo el an
   assert.ok(!sinCondicion.pasos.some((p) => p[1] === 'refresh_token_cifrado'))
 })
 
+test('repo: la marca de revocado se condiciona al token de acceso', async () => {
+  const db = clienteFalso({ data: [], error: null })
+  await crearRepo(db).actualizarConexion('a', { x: 1 }, { accesoAnterior: 'cifrado' })
+  assert.deepEqual(db.pasos, [
+    ['from', 'mp_conexiones'], ['update', { x: 1 }], ['eq', 'cuenta', 'a'],
+    ['eq', 'access_token_cifrado', 'cifrado'], ['select', 'cuenta'],
+  ])
+})
+
 test('repo: el estado no pide los tokens y el cobro abierto mira los tres estados', async () => {
   const db = clienteFalso()
   await crearRepo(db).listarConexiones()
   assert.ok(!JSON.stringify(db.pasos).includes('token'))
+  assert.match(db.pasos.find((p) => p[0] === 'select')[1], /vence_en/)
   const otra = clienteFalso({ data: [{ id: '1' }], error: null })
   assert.equal(await crearRepo(otra).hayCobroAbierto('a'), true)
   assert.deepEqual(otra.pasos.find((p) => p[0] === 'in'), ['in', 'estado', ['creando', 'pendiente', 'cancelando']])

@@ -155,6 +155,28 @@ export async function tokenDeCuenta(cuenta, { repo, env, fetchImpl = fetch, ahor
 }
 
 // ---------------------------------------------------------------------------
+// Permiso revocado
+// ---------------------------------------------------------------------------
+// Para llamar cuando una llamada hecha con el token de una cuenta devuelve 401.
+// Puede ser un rechazo de ese solo endpoint, así que se confirma con /users/me.
+// Si también da 401, marca requiere_reconectar, salvo que mientras tanto la
+// cuenta se haya reconectado o renovado. Nunca lanza.
+// -> true solo si la cuenta quedó marcada.
+export async function confirmarRevocacion(cuenta, token, { repo, env, fetchImpl = fetch }) {
+  if (!esCuenta(cuenta)) return false
+  try {
+    const r = await mp(token, 'GET', '/users/me', { fetchImpl })
+    if (r.status !== 401) return false
+    const fila = await repo.leerConexion(cuenta)
+    if (!fila || abrir(fila.access_token_cifrado, env) !== token) return false
+    return await repo.actualizarConexion(cuenta, { requiere_reconectar: true },
+      { accesoAnterior: fila.access_token_cifrado })
+  } catch {
+    return false
+  }
+}
+
+// ---------------------------------------------------------------------------
 // Autorización
 // ---------------------------------------------------------------------------
 const respuesta = (status, cuerpo) => ({ status, cuerpo })
@@ -239,8 +261,13 @@ const ERRORES_DE_TOKEN = {
   transitorio: [503, 'No se pudo renovar el permiso de Mercado Pago. Probá de nuevo en un rato.'],
 }
 const fallaDeToken = (codigo) => falla(...ERRORES_DE_TOKEN[codigo], codigo)
-const sinRespuestaUtil = (r, mensaje) =>
-  (r.status === 401 ? fallaDeToken('reconectar') : falla(502, mensaje))
+
+// Falla de una llamada hecha con el token de la cuenta (`sesionMp` es lo que
+// devuelve tokenDeCuenta). Pide reconectar solo si la revocación se confirma.
+async function fallaDeMp(r, mensaje, { token, conexion }, deps) {
+  const revocado = r.status === 401 && await confirmarRevocacion(conexion.cuenta, token, deps)
+  return revocado ? fallaDeToken('reconectar') : falla(502, mensaje)
+}
 
 // Junta todas las páginas. `leer` saca la lista de la respuesta; si no la
 // encuentra es una falla, nunca una lista vacía.
@@ -260,13 +287,15 @@ async function listarTodo({ token, ruta, porPagina, leer, fetchImpl }) {
 
 const imagenQr = (caja) => caja?.qr?.image ?? caja?.qr_response?.image ?? null
 
-async function cajasDe(token, fetchImpl) {
+async function cajasDe(sesionMp, deps) {
   const { lista, r } = await listarTodo({
-    token, fetchImpl, ruta: '/pos', porPagina: PAGINA_CAJAS,
+    token: sesionMp.token, fetchImpl: deps.fetchImpl, ruta: '/pos', porPagina: PAGINA_CAJAS,
     // La cuenta real responde con results[]; la referencia de /v2/pos, con data[].
     leer: (data) => data?.results ?? data?.data,
   })
-  if (!lista) return { error: sinRespuestaUtil(r, 'Mercado Pago no devolvió las cajas. Probá de nuevo.') }
+  if (!lista) {
+    return { error: await fallaDeMp(r, 'Mercado Pago no devolvió las cajas. Probá de nuevo.', sesionMp, deps) }
+  }
   return {
     // Sin external_id no se le pueden crear orders.
     cajas: lista.filter((c) => esTexto(c?.external_id)).map((c) => ({
@@ -277,12 +306,14 @@ async function cajasDe(token, fetchImpl) {
   }
 }
 
-async function terminalesDe(token, fetchImpl) {
+async function terminalesDe(sesionMp, deps) {
   const { lista, r } = await listarTodo({
-    token, fetchImpl, ruta: '/terminals/v1/list', porPagina: PAGINA_TERMINALES,
+    token: sesionMp.token, fetchImpl: deps.fetchImpl, ruta: '/terminals/v1/list', porPagina: PAGINA_TERMINALES,
     leer: (data) => data?.data?.terminals,
   })
-  if (!lista) return { error: sinRespuestaUtil(r, 'Mercado Pago no devolvió los posnet. Probá de nuevo.') }
+  if (!lista) {
+    return { error: await fallaDeMp(r, 'Mercado Pago no devolvió los posnet. Probá de nuevo.', sesionMp, deps) }
+  }
   return {
     terminales: lista.filter((t) => esTexto(t?.id))
       .map((t) => ({ id: t.id, modo: t.operating_mode ?? null })),
@@ -341,14 +372,15 @@ function leerDatosDeCaja(crear) {
 // Identificadores propios: solo letras y números (máximo 40 en las cajas).
 const identificador = (prefijo) => prefijo + crypto.randomUUID().replaceAll('-', '').slice(0, 20)
 
-async function estado({ repo }) {
+async function estado({ repo, ahora = new Date() }) {
   const filas = new Map((await repo.listarConexiones()).map((f) => [f.cuenta, f]))
   return respuesta(200, {
     cuentas: Object.fromEntries(CUENTAS.map((cuenta) => {
       const f = filas.get(cuenta)
       return [cuenta, {
         conectada: !!f,
-        reconectar: !!f?.requiere_reconectar,
+        // Con el permiso vencido también, aunque todavía no se haya marcado.
+        reconectar: !!f && (!!f.requiere_reconectar || !vigente(f, ahora)),
         pos: f?.external_pos_id ? { nombre: f.pos_nombre, qrImagen: f.qr_imagen } : null,
         terminalId: f?.terminal_id ?? null,
       }]
@@ -366,23 +398,28 @@ async function desconectar(cuenta, { repo }) {
 
 // Acciones que hablan con Mercado Pago: (cuerpo, token y conexión, deps).
 const CON_TOKEN = {
-  async listar_cajas(_cuerpo, { token, conexion }, { fetchImpl }) {
-    const { cajas, error } = await cajasDe(token, fetchImpl)
+  async listar_cajas(_cuerpo, sesionMp, deps) {
+    const { conexion } = sesionMp
+    const { cajas, error } = await cajasDe(sesionMp, deps)
     if (error) return error
     return respuesta(200, {
       cajas: cajas.map((c) => ({ ...c, elegida: c.externalPosId === conexion.external_pos_id })),
     })
   },
 
-  async elegir_caja(cuerpo, { token, conexion }, { repo, fetchImpl }) {
-    const { cajas, error } = await cajasDe(token, fetchImpl)
+  async elegir_caja(cuerpo, sesionMp, deps) {
+    const { conexion } = sesionMp
+    const { repo } = deps
+    const { cajas, error } = await cajasDe(sesionMp, deps)
     if (error) return error
     const caja = cajas.find((c) => c.externalPosId === cuerpo.external_pos_id)
     if (!caja) return falla(400, 'Esa caja no está en la cuenta de Mercado Pago.')
     return guardarCaja(conexion.cuenta, caja, repo)
   },
 
-  async crear_caja(cuerpo, { token, conexion }, { repo, fetchImpl }) {
+  async crear_caja(cuerpo, sesionMp, deps) {
+    const { token, conexion } = sesionMp
+    const { repo, fetchImpl } = deps
     const datos = leerDatosDeCaja(cuerpo.crear)
     if (datos.error) return falla(400, datos.error)
 
@@ -391,8 +428,9 @@ const CON_TOKEN = {
       fetchImpl,
     })
     if (!sucursal.ok || !sucursal.data?.id) {
-      return sinRespuestaUtil(sucursal,
-        'Mercado Pago no creó la sucursal. Revisá la dirección, la ciudad, la provincia y la ubicación.')
+      return fallaDeMp(sucursal,
+        'Mercado Pago no creó la sucursal. Revisá la dirección, la ciudad, la provincia y la ubicación.',
+        sesionMp, deps)
     }
 
     const externalId = identificador('VCCAJA')
@@ -407,8 +445,9 @@ const CON_TOKEN = {
       fetchImpl,
     })
     if (!caja.ok || caja.data?.external_id !== externalId) {
-      return sinRespuestaUtil(caja,
-        'Mercado Pago no confirmó la caja. Mirá la lista de cajas antes de crear otra.')
+      return fallaDeMp(caja,
+        'Mercado Pago no confirmó la caja. Mirá la lista de cajas antes de crear otra.',
+        sesionMp, deps)
     }
     return guardarCaja(conexion.cuenta, {
       externalPosId: externalId,
@@ -417,8 +456,9 @@ const CON_TOKEN = {
     }, repo)
   },
 
-  async listar_terminales(_cuerpo, { token, conexion }, { fetchImpl }) {
-    const { terminales, error } = await terminalesDe(token, fetchImpl)
+  async listar_terminales(_cuerpo, sesionMp, deps) {
+    const { conexion } = sesionMp
+    const { terminales, error } = await terminalesDe(sesionMp, deps)
     if (error) return error
     return respuesta(200, {
       terminales: terminales.map((t) => ({ ...t, elegida: t.id === conexion.terminal_id })),
@@ -426,10 +466,12 @@ const CON_TOKEN = {
   },
 
   // El único lugar que cambia el modo de un posnet, y solo cuando se pide.
-  async modo_terminal(cuerpo, { token, conexion }, { repo, fetchImpl }) {
+  async modo_terminal(cuerpo, sesionMp, deps) {
+    const { token, conexion } = sesionMp
+    const { repo, fetchImpl } = deps
     const { modo, terminal_id: id } = cuerpo
     if (modo !== 'PDV' && modo !== 'STANDALONE') return falla(400, 'Ese modo de posnet no es válido.')
-    const { terminales, error } = await terminalesDe(token, fetchImpl)
+    const { terminales, error } = await terminalesDe(sesionMp, deps)
     if (error) return error
     if (!terminales.some((t) => t.id === id)) {
       return falla(400, 'Ese posnet no está en la cuenta de Mercado Pago.')
@@ -445,8 +487,9 @@ const CON_TOKEN = {
     const confirmado = r.ok && Array.isArray(r.data?.terminals)
       && r.data.terminals.some((t) => t?.id === id && t.operating_mode === modo)
     if (!confirmado) {
-      return sinRespuestaUtil(r,
-        'Mercado Pago no confirmó el cambio de modo. Revisá en el posnet en qué modo quedó.')
+      return fallaDeMp(r,
+        'Mercado Pago no confirmó el cambio de modo. Revisá en el posnet en qué modo quedó.',
+        sesionMp, deps)
     }
 
     // Se guarda el que quedó en PDV. Con STANDALONE se olvida, si era el elegido.
