@@ -975,12 +975,15 @@ test('listar con dispositivo: además trae los cobros propios recientes en cualq
   assert.equal(Date.parse(r.cuerpo.ahora) - Date.parse(r.cuerpo.propios_desde), 7 * DIA)
 })
 
-test('listar sin dispositivo responde como antes; con uno inválido, 400', async () => {
+test('listar sin dispositivo trae los cobros y la hora del servidor, sin propios; con uno inválido, 400', async () => {
   const ctx = escenario()
   await crearQr(ctx)
   for (const pedido of [{ accion: 'listar' }, { accion: 'listar', dispositivo: null }]) {
     const r = await ctx.cobros(pedido)
-    assert.deepEqual(Object.keys(r.cuerpo), ['cobros'])
+    assert.deepEqual(Object.keys(r.cuerpo), ['cobros', 'ahora'])
+    assert.ok(Number.isFinite(Date.parse(r.cuerpo.ahora)))
+    // la misma hora con la que se calculó el vencimiento
+    assert.ok(Date.parse(r.cuerpo.cobros[0].expira_en) > Date.parse(r.cuerpo.ahora))
   }
   for (const dispositivo of ['', 'a b', 'x,registra.neq.y', 'x'.repeat(65), 5, true, {}]) {
     const r = await ctx.cobros({ accion: 'listar', dispositivo })

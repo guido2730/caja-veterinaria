@@ -38,7 +38,8 @@ function servidorFalso({ estado = cuentas({ b: LISTA_B }), cobros = [] } = {}) {
       if (s.listarFalla) return 'red'
       const abierto = (c) => ['creando', 'pendiente', 'cancelando'].includes(c.estado)
       const cobros = [...filas.values()].filter((c) => abierto(c) || (!c.registrado_en && c.estado !== 'descartado' && (c.estado === 'acreditado' || c.sin_verificar)))
-      if (!body.dispositivo) return { status: 200, cuerpo: { cobros } }
+      // En plazo: los cobros de los tests vencen a las 12:10.
+      if (!body.dispositivo) return { status: 200, cuerpo: { cobros, ahora: '2026-11-28T12:00:00.000Z' } }
       // La hora del servidor, a propósito lejos de la del dispositivo.
       return { status: 200, cuerpo: { cobros, propios: [...filas.values()].filter((c) => c.dispositivo === body.dispositivo), propios_desde: '2031-03-03T12:00:00.000Z', ahora: '2031-03-10T12:00:00.000Z' } }
     }
@@ -473,10 +474,13 @@ test('funciones quitadas con una espera: a los 10 minutos se puede quitar, con c
   assert.match(app.confirms.at(-1), /todavía podría pagarlo/)
   assert.match(app.confirms.at(-1), /revisá en Mercado Pago/i)
   assert.ok(pend(app))
+  for (const parte of [/NO vuelve a Vender/, /guardada aparte/, /Ventas/, /otro dispositivo/]) assert.match(app.confirms.at(-1), parte)
   si = true
-  app.run('mpQuitarEspera()')
+  await app.run('mpQuitarEspera()')
   assert.equal(pend(app), null)
-  assert.equal(app.run('cart.length'), 1)
+  assert.equal(app.run('cart.length'), 0, 'sin poder comprobar, la venta no vuelve a Vender')
+  assert.match(barra(app), /Venta sin cobrar guardada/)
+  assert.match(barra(app), /guardada aparte.*Ventas.*Mercado Pago/s)
   assert.doesNotMatch(barra(app), /Cobro en espera/)
   await app.run('cerrarDlg()')
   assert.ok(abrioCierre(app), 'se puede cerrar la caja')
@@ -887,6 +891,57 @@ test('cierre: un pendiente en otro dispositivo bloquea con internet, también al
   servidor.falso.filas.clear()
   await app.run('cerrarCaja()')
   assert.ok(app.run('S.sessions[0].closedAt'))
+  app.cerrar()
+})
+
+test('"Cancelar cobro" sobre un cobro de otro dispositivo pide confirmación; el propio no', async () => {
+  let si = false
+  const servidor = servidorFalso({ cobros: [cobroAjeno(5, { estado: 'pendiente' }), cobroAjeno(6, { estado: 'pendiente', cuenta: 'a', dispositivo: DISP })] })
+  const app = await abrir({ servidor, confirmar: () => si })
+  await app.run('mp.refrescar()')
+  const boton = (n) => new RegExp(`onclick="([^"]*'${UUID(n)}'[^"]*)">Cancelar cobro<`).exec(barra(app))[1]
+  const ajeno = boton(5), propio = boton(6)
+  manejadoresValidos(app, barra(app))
+  const cancelados = () => app.cobros.llamadas.filter((b) => b.accion === 'cancelar').map((b) => b.id)
+
+  await app.run(ajeno)
+  assert.match(app.confirms.at(-1), /otro dispositivo/)
+  assert.match(app.confirms.at(-1), /puede estar pagando/)
+  assert.deepEqual(cancelados(), [], 'sin el sí no se cancela')
+
+  // el mismo botón en el diálogo de "Ya hay un cobro"
+  app.run(`mpDlgExistente({cobro: ${JSON.stringify(cobroAjeno(5, { estado: 'pendiente' }))}, error: 'Ya hay uno.', adoptable: null})`)
+  const enDialogo = /onclick="([^"]*)">Cancelar cobro</.exec(app.html('#dlg'))[1]
+  const antes = app.confirms.length
+  await app.run(enDialogo)
+  assert.equal(app.confirms.length, antes + 1)
+  assert.deepEqual(cancelados(), [])
+
+  const confirmaciones = app.confirms.length
+  await app.run(propio)
+  assert.equal(app.confirms.length, confirmaciones, 'el propio no pregunta')
+  assert.deepEqual(cancelados(), [UUID(6)])
+  si = true
+  await app.run(ajeno)
+  await hasta(() => cancelados().includes(UUID(5)))
+  app.cerrar()
+})
+
+test('cierre: un cobro ajeno ya pasado de plazo según el servidor se avisa fuerte y deja cerrar', async () => {
+  let si = false
+  const servidor = servidorFalso()
+  const app = await abrir({ servidor, confirmar: () => si })
+  const viejo = cobroAjeno(5, { estado: 'pendiente' })
+  servidor.respuestas.listar = () => ({ status: 200, cuerpo: { cobros: [viejo], ahora: '2026-11-28T12:16:00.000Z' } })
+  await app.run('cerrarDlg()')
+  assert.match(app.confirms.at(-1), /⚠.*Mercado Pago.*puede haberse pagado/s)
+  assert.ok(!abrioCierre(app))
+  si = true
+  await app.run('cerrarDlg()')
+  assert.ok(abrioCierre(app))
+  await app.run('cerrarCaja()')
+  assert.ok(app.run('S.sessions[0].closedAt'))
+  assert.match(barra(app), /Cobro pendiente en otro dispositivo/, 'sigue listado')
   app.cerrar()
 })
 

@@ -7,6 +7,7 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
+import vm from 'node:vm'
 
 import { abrirApp, almacen, cobrosFalsos, locksCompartidos, nubeFalsa, scriptDeApp } from './app-sandbox.mjs'
 
@@ -59,7 +60,52 @@ test('index.html y sw.js: cobro-mp.js se carga antes del script de la app y qued
   assert.match(sw, /'\.\/cobro-flujo\.js'/)
   const flujo = HTML.indexOf('<script src="cobro-flujo.js"></script>')
   assert.ok(flujo > regla && app > flujo)
-  assert.match(sw, /const CACHE = 'caja-v32';/)
+  assert.match(sw, /const CACHE = 'caja-v33';/)
+})
+
+// sw.js sin red: `guardado` es lo que hay en la caché.
+async function pedirSinRed(request, guardado = {}) {
+  const manejadores = {}, respuestas = []
+  const INDEX = { es: 'index.html' }
+  const todo = { './index.html': INDEX, ...guardado }
+  vm.runInNewContext(leer('sw.js'), {
+    self: { addEventListener: (t, f) => { manejadores[t] = f }, location: { origin: 'http://caja.test' } },
+    caches: { match: async (k) => todo[typeof k === 'string' ? k : k.url] },
+    fetch: async () => { throw new TypeError('Failed to fetch') },
+    URL, Response,
+  })
+  manejadores.fetch({ request: { method: 'GET', ...request }, respondWith: (p) => respuestas.push(p) })
+  return { r: await respuestas[0], INDEX }
+}
+
+test('sw.js sin red: index.html reemplaza solo a una navegación, nunca a un script u otro archivo', async () => {
+  const pagina = await pedirSinRed({ url: 'http://caja.test/caja/?mp=ok', mode: 'navigate' })
+  assert.equal(pagina.r, pagina.INDEX)
+  for (const mode of ['no-cors', 'cors', 'same-origin']) {
+    const script = await pedirSinRed({ url: 'http://caja.test/caja/cobro-mp.js', mode })
+    assert.notEqual(script.r, script.INDEX, mode)
+    assert.equal(script.r.type, 'error', 'falla como falla la red')
+  }
+  const copia = { es: 'cobro-mp.js' }
+  const url = 'http://caja.test/caja/cobro-mp.js'
+  assert.equal((await pedirSinRed({ url, mode: 'no-cors' }, { [url]: copia })).r, copia)
+})
+
+test('sin cobro-mp.js se ve "recargá la app"; con él, no', async () => {
+  const rota = await abrirApp({ sinReglas: true })
+  assert.match(rota.html('#mpbar'), /recargá la app/i)
+  assert.match(rota.html('#mpbar'), /location\.reload\(\)/)
+  rota.cerrar()
+  const bien = await abrirApp()
+  assert.doesNotMatch(bien.html('#mpbar'), /recargá la app/i)
+  bien.cerrar()
+})
+
+test('supabase/config.toml: project_id es el proyecto de la app y va antes de la primera sección', () => {
+  const toml = leer('supabase/config.toml')
+  const ref = /const SB_URL = 'https:\/\/([a-z]+)\.supabase\.co'/.exec(HTML)[1]
+  const raiz = toml.slice(0, toml.search(/^\[/m))
+  assert.match(raiz, new RegExp(`^project_id = "${ref}"\\r?$`, 'm'))
 })
 
 // ---------------------------------------------------------------------------

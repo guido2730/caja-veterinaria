@@ -210,6 +210,17 @@ export async function atenderConectar(cuerpo, { repo, env, ahora = new Date() })
   return respuesta(200, { url: url.href })
 }
 
+// El código corto de error de Mercado Pago ('invalid_grant'); nada que no tenga
+// esa forma.
+const CODIGO_DE_ERROR = /^[A-Za-z0-9_.-]{1,60}$/
+
+// Para saber por qué no se pudo conectar. Solo el status y ese código: nunca el
+// cuerpo, el código de autorización, el state ni los tokens.
+function anotarRechazo({ status, data }) {
+  const codigo = typeof data?.error === 'string' && CODIGO_DE_ERROR.test(data.error) ? ` ${data.error}` : ''
+  console.error(`mp-caja: Mercado Pago rechazó la autorización: ${status ?? 'sin respuesta'}${codigo}`)
+}
+
 // Vuelta de Mercado Pago, sin sesión: vale solo con un state propio, vigente y
 // sin usar. -> true si la cuenta quedó conectada.
 export async function completarAutorizacion({ code, state }, { repo, env, fetchImpl = fetch, ahora = new Date() }) {
@@ -231,7 +242,10 @@ export async function completarAutorizacion({ code, state }, { repo, env, fetchI
   })
   const { access_token: acceso, refresh_token: refresh, user_id: usuario, expires_in: vida } = r.data ?? {}
   // Sin refresh token no se podría renovar: se rechaza ahora y no a los 180 días.
-  if (!r.ok || !esTexto(acceso) || !esTexto(refresh) || !/^\d+$/.test(String(usuario ?? ''))) return false
+  if (!r.ok || !esTexto(acceso) || !esTexto(refresh) || !/^\d+$/.test(String(usuario ?? ''))) {
+    anotarRechazo(r)
+    return false
+  }
 
   const { cuenta } = autorizacion
   const anterior = await repo.leerConexion(cuenta)

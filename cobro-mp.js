@@ -25,6 +25,8 @@
   const CLAVE_DISPOSITIVO = 'caja_mp_dispositivo'
   // Un cobro acreditado hasta 2 minutos después de vencer todavía se registra solo.
   const TOLERANCIA_VENCIDO_MS = 2 * MIN
+  // Lo que se espera la respuesta de nuestro servidor mientras se registra.
+  const PLAZO_SERVIDOR_MS = 30 * 1000
   const BLOQUEO = 'caja-mp-registro'
   const ESPERA_BLOQUEO_MS = 2 * MIN
 
@@ -237,6 +239,7 @@
   //   registrarLocal(cobro, movimientos, marca) -> Promise (sincrónico hasta devolver la promesa del
   //     guardado; guarda la marca en la misma transacción que la venta y el stock)
   //   ahora?() -> ISO   reloj?() -> ms   locks? (navigator.locks)   esperaBloqueo? (ms)   vidaMarca? (ms)
+  //   plazo? (ms)   lo que se espera cada respuesta del servidor; vencido cuenta como sin respuesta
   // Marca: cada registro guarda "este cobro ya se registró en este dispositivo"
   // en una clave propia que nada más escribe. Las pestañas comparten lo
   // guardado pero no la memoria, y la bajada de una pestaña reescribe las
@@ -299,12 +302,21 @@
     async function intentar(fn) {
       try { return (await fn()) === true } catch (e) { return false }
     }
+    // Un pedido que no contesta no puede trabar la cola ni el bloqueo entre
+    // pestañas. Si llega tarde nadie lo usa: repetir 'tomar' y 'registrado' desde
+    // el mismo dispositivo da lo mismo.
     async function pedir(accion, datos) {
+      let limite = null
       try {
-        const r = await deps.servidor(accion, datos)
+        const r = await Promise.race([
+          deps.servidor(accion, datos),
+          new Promise((res) => { limite = setTimeout(() => res({ red: true, error: 'Sin respuesta.' }), deps.plazo || PLAZO_SERVIDOR_MS) }),
+        ])
         return r && (r.red || typeof r.status === 'number') ? r : { red: true }
       } catch (e) {
         return { red: true, error: e }
+      } finally {
+        if (limite) clearTimeout(limite)
       }
     }
     async function avisar(id, disp) {

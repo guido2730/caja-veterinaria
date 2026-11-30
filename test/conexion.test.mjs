@@ -423,6 +423,41 @@ test('callback: state vencido, ajeno, alterado o sin código no canjea nada', as
   assert.equal(repo.filas.size, 0)
 })
 
+test('callback: un rechazo de Mercado Pago deja el status y su código de error, y nada secreto', async (t) => {
+  const registrado = []
+  for (const nivel of ['log', 'info', 'warn', 'error', 'debug']) t.mock.method(console, nivel, (...a) => registrado.push(a))
+  const SECRETOS = ['TG-secreto-1', 'APP_USR-token-secreto', 'renovar-secreto', 'texto-del-cuerpo', ENV.MP_CAJA_CLIENT_SECRET, ENV.MP_CAJA_CLIENT_ID, CLAVE]
+  const cuerpo = (error) => ({ error, error_description: 'texto-del-cuerpo TG-secreto-1', message: 'APP_USR-token-secreto', refresh_token: 'renovar-secreto' })
+  const casos = [
+    { respuesta: [400, cuerpo('invalid_grant')], esperado: /400 invalid_grant$/ },
+    { respuesta: [401, cuerpo('invalid_client.v2-x')], esperado: /401 invalid_client\.v2-x$/ },
+    // un "código" que no tiene forma de código no se anota
+    { respuesta: [400, cuerpo('invalid grant TG-secreto-1')], esperado: /400$/ },
+    { respuesta: [400, cuerpo('x'.repeat(61))], esperado: /400$/ },
+    { respuesta: [400, cuerpo({ detalle: 'texto-del-cuerpo' })], esperado: /400$/ },
+    { respuesta: [200, { access_token: 'APP_USR-token-secreto', user_id: 999 }], esperado: /200$/ },
+    { respuesta: caida, esperado: /sin respuesta$/ },
+  ]
+  for (const { respuesta, esperado } of casos) {
+    const repo = repoMemoria()
+    const state = (await empezar(repo)).searchParams.get('state')
+    const verifier = [...repo.autorizaciones.values()][0].verifier
+    registrado.length = 0
+    assert.equal(await completarAutorizacion({ code: 'TG-secreto-1', state }, deps(repo, fetchFalso({ 'POST /oauth/token': respuesta }))), false)
+    assert.equal(registrado.length, 1)
+    const linea = registrado[0].map((a) => (typeof a === 'string' ? a : JSON.stringify(a))).join(' ')
+    assert.match(linea, esperado)
+    assert.match(linea, /autorización/)
+    for (const secreto of SECRETOS.concat(state, verifier)) assert.ok(!linea.includes(secreto), `se anotó: ${secreto}`)
+  }
+  // si sale bien no se anota nada
+  const repo = repoMemoria()
+  const state = (await empezar(repo)).searchParams.get('state')
+  registrado.length = 0
+  assert.equal(await completarAutorizacion({ code: 'TG-1', state }, deps(repo, fetchFalso({ 'POST /oauth/token': [200, TOKENS_NUEVOS] }))), true)
+  assert.deepEqual(registrado, [])
+})
+
 test('callback: si Mercado Pago rechaza o falta un token, no guarda', async () => {
   for (const respuesta of [
     [400, { error: 'invalid_grant' }],

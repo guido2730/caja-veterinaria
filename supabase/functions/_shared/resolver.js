@@ -679,8 +679,11 @@ export async function atenderCobros(cuerpo, deps) {
     const de = cuerpo.dispositivo
     const sin = de === undefined || de === null
     if (!sin && !(typeof de === 'string' && ID_DISPOSITIVO.test(de))) return pedidoInvalido('No se reconoce el dispositivo.')
+    // Antes de revisar: si la revisión tarda, la hora informada no se adelanta.
+    const hora = (deps.ahora ?? new Date()).toISOString()
     const cobros = (await r.listar()).map(formaCobro)
-    if (sin) return { status: 200, cuerpo: { cobros } }
+    // `ahora` va siempre: con eso la app decide si un cobro ya pasó su plazo.
+    if (sin) return { status: 200, cuerpo: { cobros, ahora: hora } }
     // Después de revisar los vencidos, así los estados salen al día.
     const p = await r.propios(de)
     return { status: 200, cuerpo: { cobros, propios: p.cobros.map(formaCobro), propios_desde: p.desde, ahora: p.ahora } }

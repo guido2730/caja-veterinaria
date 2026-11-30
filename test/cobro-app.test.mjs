@@ -631,6 +631,46 @@ function dispositivoFalso({ servidor, cloud = nube(), id = 'disp-1', sesiones = 
   return d
 }
 
+// El pedido que no contesta; `soltar` hace llegar la respuesta tarde.
+function colgado(servidor, accion) {
+  const pedidos = []
+  const original = servidor.pedir.bind(servidor)
+  let activo = true
+  servidor.pedir = (a, x) => (activo && a === accion ? new Promise((soltar) => { pedidos.push(() => original(a, x).then(soltar)) }) : original(a, x))
+  return { pedidos, soltar: () => Promise.all(pedidos.map((p) => p())), andar: () => { activo = false } }
+}
+const conLimite = (p) => Promise.race([p, new Promise((r) => setTimeout(() => r({ resultado: 'COLGADO' }), 1000))])
+
+test('registrar: un tomar que no contesta vence, no registra (ni cuando llega tarde) y el reintento registra una vez', async () => {
+  const servidor = servidorDeCobros([cobroDe()])
+  const c = colgado(servidor, 'tomar')
+  const d = dispositivoFalso({ servidor, plazo: 20 })
+  assert.deepEqual(await conLimite(d.motor.registrar(cobroDe())), { resultado: 'sin_conexion' })
+  await c.soltar() // el servidor sí lo anotó: la respuesta llega cuando ya nadie la espera
+  await tick()
+  await tick()
+  assert.equal(d.registros, 0)
+  assert.equal(d.movements.length, 0)
+  assert.equal(servidor.filas.get(ID).registra, 'disp-1')
+  c.andar()
+  assert.deepEqual(await d.motor.registrar(cobroDe()), { resultado: 'registrado', avisado: true, guardado: true })
+  assert.equal(d.registros, 1)
+  assert.equal(d.stock.get('p1'), 9)
+})
+
+test('registrar: un aviso de registrado que no contesta vence; el reintento solo avisa', async () => {
+  const servidor = servidorDeCobros([cobroDe()])
+  const c = colgado(servidor, 'registrado')
+  const d = dispositivoFalso({ servidor, plazo: 20 })
+  assert.deepEqual(await conLimite(d.motor.registrar(cobroDe())), { resultado: 'registrado', avisado: false, guardado: true })
+  c.andar()
+  assert.deepEqual(await d.motor.registrar(cobroDe()), { resultado: 'ya_registrado', avisado: true })
+  await c.soltar()
+  assert.equal(d.registros, 1)
+  assert.equal(d.movements.length, 1)
+  assert.equal(d.cloud.stock.get('p1'), 9)
+})
+
 test('registrar: el orden es sincronizar, tomar, registrar, sincronizar, avisar', async () => {
   const servidor = servidorDeCobros([cobroDe()])
   const d = dispositivoFalso({ servidor })

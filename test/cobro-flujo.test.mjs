@@ -32,6 +32,8 @@ const lista = (...cobros) => ({ status: 200, cuerpo: { cobros } })
 // La hora del servidor, a propósito lejísimos de la del dispositivo de los tests.
 const SERVIDOR_AHORA = '2031-03-10T12:00:00.000Z'
 const SERVIDOR_DESDE = '2031-03-03T12:00:00.000Z'
+// Hora del servidor antes de que venza el cobro de los tests (12:10).
+const EN_PLAZO = '2026-11-28T12:00:00.000Z'
 const propiosDelServidor = (propios, desde = SERVIDOR_DESDE) => ({ propios, propios_desde: desde, ahora: SERVIDOR_AHORA })
 const listaCon = (propios, cobros = [], desde) => ({ status: 200, cuerpo: { cobros, ...propiosDelServidor(propios, desde) } })
 const creado = (c, extra = {}) => ({ status: 201, cuerpo: { cobro: c, ...extra } })
@@ -62,10 +64,13 @@ function mundo({ servidor = {}, registrar, almacen, sesiones, movimientos = [] }
       if (typeof r === 'function') r = await r(d)
       else if (Array.isArray(r)) r = r.length > 1 ? r.shift() : r[0]
       const salida = structuredClone(r || { red: true })
-      // Como el servidor: con `dispositivo`, listar trae además los cobros propios.
-      // Si el test no dice cuáles, son los suyos de `cobros`.
-      if (accion === 'listar' && !w.servidorViejo && d.dispositivo && salida.status === 200 && Array.isArray(salida.cuerpo?.cobros) && !salida.cuerpo.propios) {
-        Object.assign(salida.cuerpo, propiosDelServidor(salida.cuerpo.cobros.filter((c) => c.dispositivo === d.dispositivo)))
+      // Como el servidor: listar trae siempre su hora y, con `dispositivo`, además
+      // los cobros propios. Si el test no dice cuáles, son los suyos de `cobros`.
+      if (accion === 'listar' && !w.servidorViejo && salida.status === 200 && Array.isArray(salida.cuerpo?.cobros)) {
+        if (d.dispositivo && !salida.cuerpo.propios) {
+          Object.assign(salida.cuerpo, propiosDelServidor(salida.cuerpo.cobros.filter((c) => c.dispositivo === d.dispositivo)))
+          if (w.ahoraServidor) salida.cuerpo.ahora = w.ahoraServidor
+        } else if (!d.dispositivo && !salida.cuerpo.ahora) salida.cuerpo.ahora = w.ahoraServidor || EN_PLAZO
       }
       return salida
     },
@@ -1165,13 +1170,14 @@ for (const [nombre, falla] of [['404 sin cobro', NO_INSTALADA], ['500 sin cuerpo
     await consultarA(w, 0)
     await consultarA(w, 9)
     assert.equal(w.f.puedeQuitar(), false)
-    assert.equal(w.f.quitarEspera(), false)
+    assert.equal(await w.f.quitarEspera(), false)
     await consultarA(w, 1)
     assert.equal(w.f.puedeQuitar(), true)
     assert.ok((await w.f.revisarCierre('s1')).bloqueo, 'mientras está la espera no se cierra')
-    assert.equal(w.f.quitarEspera(), true)
+    assert.equal(await w.f.quitarEspera(), true)
     assert.equal(w.pend(), null)
-    assert.deepEqual(w.carrito, TICKET())
+    assert.equal(w.carrito, null, 'sin comprobar, la venta no vuelve a Vender')
+    assert.deepEqual(w.f.guardadas().map((g) => g.ticket), [TICKET()])
     assert.equal((await w.f.revisarCierre('s1')).bloqueo, null)
     w.servidor.listar = lista(pagado())
     await sinSolos(w)
@@ -1231,7 +1237,7 @@ test('quitar la espera: el tiempo sin consultar (app cerrada, sin sesión, dormi
   w.ahora += 12 * 60 * MIN
   const f2 = Flujo.crearFlujo(w.deps())
   assert.equal(f2.puedeQuitar(), false, 'antes de consultar nada')
-  assert.equal(f2.quitarEspera(), false)
+  assert.equal(await f2.quitarEspera(), false)
   await consultarA(w, 0, f2)
   assert.equal(f2.puedeQuitar(), false, 'la cuenta empieza de nuevo')
   await consultarA(w, 9, f2)
@@ -1428,10 +1434,53 @@ const noVuelve = (w, mensaje) => {
   assert.match(w.f.mensajes()[0].texto, mensaje)
 }
 
-test('listar manda el dispositivo', async () => {
-  const w = mundo()
-  await w.f.refrescar()
-  assert.deepEqual(w.llamadas, [{ accion: 'listar', dispositivo: DISP }])
+const conDispositivo = (w) => w.llamadas.filter((l) => l.accion === 'listar').map((l) => l.dispositivo || null)
+
+test('el sondeo sin nada propio por resolver no pide los cobros propios (dispositivo)', async () => {
+  // quieto, con un cobro abierto de otro dispositivo y con uno pagado esperando a alguien
+  for (const cobros of [[], [cobro({ dispositivo: 'otro' })], [pagado({ dispositivo: 'otro' })]]) {
+    const w = mundo({ servidor: { listar: lista(...cobros) } })
+    await w.f.cargarEstado()
+    await w.f.refrescar()
+    for (let i = 0; i < 5; i++) { w.ahora += 61_000; await w.f.tick() }
+    await w.f.revisarCierre('s1')
+    assert.ok(w.cuantas('listar') >= 6)
+    assert.deepEqual([...new Set(conDispositivo(w))], [null], JSON.stringify(cobros.map((c) => c.estado)))
+  }
+  // con la espera ya identificada, también en 'creando' (que se sigue solo con listar)
+  for (const c of [cobro(), cobro({ estado: 'creando' })]) {
+    const w = mundo({ servidor: { crear: creado(c), verificar: ok(c), listar: [lista(), lista(c)] } })
+    await w.f.cargarEstado()
+    await w.cobrar()
+    w.llamadas.length = 0
+    for (let i = 0; i < 3; i++) { w.ahora += 61_000; await w.f.tick() }
+    assert.ok(w.cuantas('listar') >= 3)
+    assert.deepEqual([...new Set(conDispositivo(w))], [null], c.estado)
+  }
+})
+
+test('lo que decide con los cobros propios los sigue pidiendo (dispositivo)', async () => {
+  // antes de crear
+  const w = mundo({ servidor: { crear: creado(cobro()) } })
+  await w.cobrar()
+  assert.deepEqual(conDispositivo(w), [DISP])
+  // al buscar una espera sin id, también desde el sondeo de la lista
+  const s = await sinId()
+  s.llamadas.length = 0
+  s.ahora += 61_000
+  await s.f.tick()
+  await s.f.refrescar()
+  assert.deepEqual([...new Set(conDispositivo(s))], [DISP])
+  // "Volver a la venta"
+  s.llamadas.length = 0
+  assert.equal(await s.f.abandonar(), true)
+  assert.deepEqual(conDispositivo(s), [DISP])
+  // un cobro que el servidor dice no conocer
+  const n = await esperando({ servidor: { verificar: { status: 404, cuerpo: { cobro: null, error: 'No se encontró ese cobro.' } } } })
+  await n.f.tick()
+  n.llamadas.length = 0
+  assert.equal(await n.f.abandonar(), true)
+  assert.deepEqual(conDispositivo(n), [DISP])
 })
 
 test('sin id: otro dispositivo lo registró (solo figura en propios): la espera termina sin devolver la venta', async () => {
@@ -1712,9 +1761,10 @@ test('quitar la espera: si esa venta ya está registrada no se devuelve a Vender
   await consultarA(w, 0)
   await consultarA(w, 10)
   cargarVenta(w, cobro({ sin_verificar: true }))
-  assert.equal(w.f.quitarEspera(), false)
+  assert.equal(await w.f.quitarEspera(), false)
   assert.equal(w.pend(), null)
   assert.equal(w.carrito, null)
+  assert.deepEqual(w.f.guardadas(), [])
   assert.equal(w.f.avisos().length, 1)
   w.servidor.verificar = ok(pagado({ sin_verificar: true, registrado_en: 'x' }))
   await w.f.verificarCobro(UUID(1))
@@ -1790,4 +1840,188 @@ test('cierre: un cobro pagado sin registrar de esa caja se avisa antes; el de ot
 test('cierre: sin nada pendiente no hay avisos', async () => {
   const w = await paraCerrar()
   assert.deepEqual(await w.f.revisarCierre('s1'), { bloqueo: null, avisos: [] })
+})
+
+// ---------------------------------------------------------------------------
+// Cierre: un cobro que el servidor no puede comprobar no traba para siempre
+// ---------------------------------------------------------------------------
+// El cobro de los tests vence 12:10: hasta las 12:15 del servidor bloquea.
+const CASI = '2026-11-28T12:14:59.999Z'
+const PASADO = '2026-11-28T12:15:00.000Z'
+const avisaFuerte = (r) => {
+  assert.equal(r.bloqueo, null)
+  const texto = r.avisos.join(' ')
+  for (const parte of [/⚠/, /Mercado Pago/, /puede haberse pagado/, /sigue a la vista/]) assert.match(texto, parte)
+}
+
+test('cierre: un cobro abierto bloquea hasta 5 minutos después de vencer (hora del servidor); después avisa fuerte', async () => {
+  for (const estado of ['pendiente', 'cancelando', 'creando']) {
+    const w = await paraCerrar({ listar: lista(cobro({ dispositivo: 'otro', estado })) })
+    // el reloj del dispositivo no cuenta: está años adelantado y sigue bloqueando
+    w.ahora = Date.parse('2040-01-01T00:00:00Z')
+    w.ahoraServidor = CASI
+    assert.match((await w.f.revisarCierre('s1')).bloqueo, /otro dispositivo/, estado)
+    w.ahora = 0
+    w.ahoraServidor = PASADO
+    avisaFuerte(await w.f.revisarCierre('s1'))
+    assert.deepEqual(w.f.abiertos().map((c) => c.id), [UUID(1)], 'el cobro sigue listado')
+  }
+})
+
+test('cierre: sin la hora del servidor o sin el vencimiento, o ilegibles, se sigue bloqueando', async () => {
+  const casos = [
+    { viejo: true },
+    { ahora: 'no es una fecha' },
+    { ahora: PASADO, expira_en: null },
+    { ahora: PASADO, expira_en: 'mañana' },
+  ]
+  for (const caso of casos) {
+    const w = await paraCerrar({ listar: lista(cobro({ dispositivo: 'otro', ...('expira_en' in caso ? { expira_en: caso.expira_en } : {}) })) })
+    w.servidorViejo = !!caso.viejo
+    w.ahoraServidor = caso.ahora
+    assert.match((await w.f.revisarCierre('s1')).bloqueo, /otro dispositivo/, JSON.stringify(caso))
+  }
+})
+
+test('cierre: con un cobro pasado de plazo y otro vigente, el vigente sigue bloqueando', async () => {
+  const w = await paraCerrar({ listar: lista(cobro({ dispositivo: 'otro' }), cobro({ id: UUID(2), cuenta: 'a', dispositivo: 'otro', expira_en: '2026-11-28T12:30:00.000Z' })) })
+  w.ahoraServidor = PASADO
+  assert.match((await w.f.revisarCierre('s1')).bloqueo, /otro dispositivo/)
+})
+
+test('cierre: la espera de este dispositivo, apartada o no, se puede pasar solo con una respuesta nueva del servidor', async () => {
+  for (const apartar of [false, true]) {
+    const w = await esperando({ servidor: { verificar: { status: 409, cuerpo: { cobro: cobro(), error: 'Volvé a conectar.', codigo: 'reconectar' } } } })
+    await w.f.tick()
+    if (apartar) assert.equal(w.f.apartar(), true)
+    w.servidor.listar = lista(cobro())
+    w.ahoraServidor = CASI
+    assert.match((await w.f.revisarCierre('s1')).bloqueo, /este dispositivo/)
+    w.ahoraServidor = PASADO
+    avisaFuerte(await w.f.revisarCierre('s1'))
+    assert.ok(w.pend(), 'la espera no se toca')
+    assert.equal(w.carrito, null)
+    // ya no figura en la lista: vale el vencimiento que había mandado el servidor
+    w.servidor.listar = lista()
+    avisaFuerte(await w.f.revisarCierre('s1'))
+    // sin respuesta, sin hora o sin internet: como antes, bloquea
+    w.servidor.listar = { red: true }
+    assert.match((await w.f.revisarCierre('s1')).bloqueo, /este dispositivo/)
+    w.servidor.listar = lista(cobro())
+    w.servidorViejo = true
+    assert.match((await w.f.revisarCierre('s1')).bloqueo, /este dispositivo/)
+    w.servidorViejo = false
+    w.online = false
+    assert.match((await w.f.revisarCierre('s1')).bloqueo, /este dispositivo/)
+  }
+})
+
+test('cierre: la espera que la lista muestra pagada no se pasa por alto, y una sin id sigue bloqueando', async () => {
+  const w = await esperando()
+  w.servidor.listar = lista(pagado())
+  w.ahoraServidor = PASADO
+  assert.match((await w.f.revisarCierre('s1')).bloqueo, /este dispositivo/)
+  const s = await sinId()
+  s.ahoraServidor = PASADO
+  assert.match((await s.f.revisarCierre('s1')).bloqueo, /este dispositivo/)
+})
+
+for (const codigo of ['reconectar', 'transitorio']) {
+  test(`quitar la espera con ${codigo}: recién pasado el plazo según el servidor`, async () => {
+    const status = codigo === 'reconectar' ? 409 : 503
+    const w = await esperando({ servidor: { verificar: { status, cuerpo: { cobro: cobro(), error: 'x', codigo } }, listar: lista(cobro()) } })
+    w.ahoraServidor = CASI
+    w.ahora = Date.parse('2040-01-01T00:00:00Z')
+    await consultarA(w, 0)
+    await consultarA(w, 2)
+    assert.equal(w.f.puedeQuitar(), false, 'el reloj del dispositivo no cuenta')
+    w.ahoraServidor = PASADO
+    await consultarA(w, 2)
+    assert.equal(w.f.puedeQuitar(), true)
+    w.online = false
+    assert.equal(w.f.puedeQuitar(), false)
+    w.online = true
+    // la respuesta siguiente ya no trae el código: no alcanza
+    w.servidor.verificar = ok(cobro())
+    await consultarA(w, 0)
+    assert.equal(w.f.puedeQuitar(), false)
+  })
+}
+
+test('quitar la espera: pasado el plazo, un error sin reconectar ni transitorio no la habilita', async () => {
+  const w = await esperando({ servidor: { verificar: { status: 409, cuerpo: { cobro: cobro(), error: 'La order no coincide.' } }, listar: lista(cobro()) } })
+  w.ahoraServidor = PASADO
+  await consultarA(w, 0)
+  await consultarA(w, 3)
+  assert.equal(w.f.puedeQuitar(), false)
+})
+
+// ---------------------------------------------------------------------------
+// "Quitar la espera" consulta una vez más antes de soltar la venta
+// ---------------------------------------------------------------------------
+async function quitable() {
+  const w = await esperando({ servidor: { verificar: NO_INSTALADA } })
+  w.servidor.listar = NO_INSTALADA
+  await consultarA(w, 0)
+  await consultarA(w, 10)
+  assert.equal(w.f.puedeQuitar(), true)
+  w.llamadas.length = 0
+  return w
+}
+const aparte = (w) => {
+  assert.equal(w.pend(), null)
+  assert.equal(w.carrito, null, 'no vuelve a Vender')
+  assert.deepEqual(w.f.guardadas().map((g) => g.ticket), [TICKET()])
+  const texto = w.f.mensajes()[0].texto
+  for (const parte of [/guardada aparte/, /Ventas/, /otro dispositivo/, /Mercado Pago/]) assert.match(texto, parte)
+}
+
+test('quitar la espera: hace una consulta nueva con dispositivo; si ya está registrada termina sin devolver la venta', async () => {
+  for (const respuesta of [listaCon([registradoPorOtro()]), listaCon([registradoPorOtro({ estado: 'cancelado', sin_verificar: true })])]) {
+    const w = await quitable()
+    w.servidor.listar = respuesta
+    w.servidor.verificar = { red: true }
+    assert.equal(await w.f.quitarEspera(), false)
+    assert.equal(w.llamadas[0].accion, 'listar')
+    assert.equal(w.llamadas[0].dispositivo, DISP)
+    noVuelve(w, /registrad/i)
+    assert.equal(w.registros.length, 0)
+  }
+})
+
+test('quitar la espera: si la consulta nueva la muestra pagada o para registrar, queda por registrar y nunca sola', async () => {
+  for (const c of [pagado(), cobro({ estado: 'cancelado', sin_verificar: true })]) {
+    const w = await quitable()
+    w.servidor.listar = lista(c)
+    assert.equal(await w.f.quitarEspera(), false)
+    assert.equal(w.pend(), null)
+    assert.equal(w.carrito, null)
+    assert.deepEqual(w.f.guardadas(), [])
+    await sinSolos(w)
+    assert.deepEqual(w.f.porRegistrar().map((x) => x.id), [UUID(1)])
+    assert.match(w.f.explicacion(w.f.porRegistrar()[0]), /Registrar acá/)
+  }
+})
+
+test('quitar la espera: sin pagar según el servidor, o sin poder saberlo, la venta queda guardada aparte', async () => {
+  const casos = [
+    ['sigue abierto', (w) => { w.servidor.listar = lista(cobro()) }, true],
+    ['vencido', (w) => { w.servidor.listar = listaCon([cobro({ estado: 'vencido' })]) }, false],
+    ['no está', (w) => { w.servidor.listar = lista() }, false],
+    ['sin red', (w) => { w.servidor.listar = { red: true } }, true],
+    ['500', (w) => { w.servidor.listar = { status: 500, cuerpo: null } }, true],
+    ['sin propios', (w) => { w.servidorViejo = true; w.servidor.listar = lista() }, false],
+  ]
+  for (const [nombre, preparar, listado] of casos) {
+    const w = await quitable()
+    preparar(w)
+    assert.equal(await w.f.quitarEspera(), true, nombre)
+    aparte(w)
+    assert.deepEqual(w.f.abiertos().map((c) => c.id), listado ? [UUID(1)] : [], nombre)
+    // el pago que llega después no se registra solo
+    w.servidorViejo = false
+    w.servidor.listar = lista(pagado())
+    await sinSolos(w)
+    assert.deepEqual(w.f.porRegistrar().map((c) => c.id), [UUID(1)], nombre)
+  }
 })

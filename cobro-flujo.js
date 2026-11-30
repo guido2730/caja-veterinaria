@@ -34,6 +34,10 @@
   const HUECO_FALLA_MS = 2 * 60 * 1000
   // Holgura entre dos horas del servidor (nunca se comparan con la del dispositivo).
   const MARGEN_SERVIDOR_MS = 60 * 1000
+  // Un cobro abierto frena el cierre hasta este rato después de vencer, en hora del servidor.
+  const GRACIA_CIERRE_MS = 5 * 60 * 1000
+  // Respuestas que dicen que el servidor no puede preguntarle a Mercado Pago.
+  const SIN_PERMISO = ['reconectar', 'transitorio']
   // El único aviso del servidor que asegura que la order existe y sigue viva
   // (resolver.js, MENSAJES.ordenViva). Solo ahí "Cancelar" sirve sobre un cerrado.
   const ORDEN_VIVA = /todavía permite pagar este cobro/i
@@ -66,11 +70,17 @@
     esperaSync: 'El pago llegó. Falta que la venta sincronice en este dispositivo para marcarla verificada.',
     cierreSinInternet: 'Sin internet no se puede saber si hay un cobro pendiente en otro dispositivo.',
     cierreSinLista: 'No se pudo consultar si hay un cobro pendiente en otro dispositivo.',
+    quitada: 'Se quitó la espera y la venta no volvió a Vender: quedó guardada aparte. El cobro no se canceló y, si se paga, no se registra solo. Antes de cargarla o cobrarla, revisá Ventas (otro dispositivo puede haberla registrado) y la actividad de Mercado Pago.',
   })
 
   const abierto = (c) => !!c && ABIERTOS.includes(c.estado)
   const registrableEnServidor = (c) => !!c && c.estado !== 'descartado' && !c.registrado_en &&
     (c.estado === 'acreditado' || c.sin_verificar === true)
+  // Las dos horas son del servidor. Sin alguna que se entienda, no se da por pasado.
+  const pasoElPlazo = (c, ahora) => {
+    const vence = Date.parse(c && c.expira_en), hora = Date.parse(ahora)
+    return Number.isFinite(vence) && Number.isFinite(hora) && hora >= vence + GRACIA_CIERRE_MS
+  }
 
   // ---------------------------------------------------------------------------
   // Reglas sueltas
@@ -427,12 +437,25 @@
         if (c.estado === 'acreditado' && !yaEsta(c.id)) quitarAviso(c.id)
       }
     }
+    // Queda anotado cuando el servidor muestra que la espera ya pasó su plazo (no
+    // vuelve atrás: su hora solo avanza).
+    function anotarPlazo(cobros, ahora) {
+      const rec = pendiente()
+      if (!rec || !rec.id || rec.pasoElPlazo) return
+      if (!pasoElPlazo(cobros.find((c) => c.id === rec.id) || rec.cobro, ahora)) return
+      cambiarPendiente(rec.token, { pasoElPlazo: true })
+      cambio()
+    }
     // Una consulta nueva (para decidir algo ahora). -> cobros | null
     // `oir` recibe la respuesta entera.
-    async function listarAhora(oir) {
+    // Los cobros propios pesan y el sondeo es constante: se piden solo con
+    // `propios` (se va a decidir con ellos) o mientras la espera no tiene id.
+    async function listarAhora(oir, { propios = false } = {}) {
       const n = ++pedidoLista
       ultimaLista = reloj()
-      const r = await pedir('listar', { dispositivo: deps.dispositivo() })
+      const rec = pendiente()
+      const conPropios = propios || (!!rec && !rec.id && rec.fase === 'creando')
+      const r = await pedir('listar', conPropios ? { dispositivo: deps.dispositivo() } : {})
       if (oir) oir(r)
       const cobros = r.status === 200 && r.cuerpo && Array.isArray(r.cuerpo.cobros) ? r.cuerpo.cobros : null
       // Una respuesta vieja que llega tarde no pisa a una más nueva.
@@ -442,6 +465,7 @@
         aplicarLista(cobros, p && p.cobros)
         cambio()
       }
+      if (cobros) anotarPlazo(cobros, r.cuerpo.ahora)
       return cobros
     }
     function refrescar() {
@@ -596,7 +620,7 @@
         const deLaFuncion = !!(r.cuerpo && typeof r.cuerpo.error === 'string')
         cambiarPendiente(token, {
           falla: true, aviso: null, error: textoDe(r, TEXTOS.sinRespuesta),
-          noEncontrado: r.status === 404 && deLaFuncion,
+          noEncontrado: r.status === 404 && deLaFuncion, codigo: (r.cuerpo && r.cuerpo.codigo) || null,
         })
         cambio()
         return
@@ -642,6 +666,7 @@
       cambiarPendiente(token, {
         fase: 'esperando', id: c.id, cobro: c, aviso: aviso || (c.estado === 'creando' ? rec.aviso || null : null), error,
         noEncontrado: false, sinRastro: false, sinComprobar: false, falla: r.status >= 500 || !!r.cuerpo.codigo,
+        codigo: r.cuerpo.codigo || null,
       })
       cambio()
     }
@@ -661,7 +686,7 @@
     // Pide la lista para la espera. -> { cobros | null, p: sus propios | null }
     async function listarParaEspera(token) {
       let respuesta = null
-      const cobros = await listarAhora((r) => { respuesta = r; anotarServidor(token, r) })
+      const cobros = await listarAhora((r) => { respuesta = r; anotarServidor(token, r) }, { propios: true })
       return { cobros, p: cobros ? propiosDe(respuesta) : null }
     }
     // Busca el cobro de una espera sin id y, si está, lo resuelve.
@@ -836,22 +861,50 @@
       return true
     }
 
-    // Nuestro servidor dejó de atender esta espera (las funciones no están o fallan
-    // siempre): se puede quitar para no trabar la caja ni su cierre.
+    // Nuestro servidor dejó de atender esta espera (las funciones no están, fallan
+    // siempre, o ya pasó el plazo y no puede preguntarle a Mercado Pago): se puede
+    // quitar para no trabar la caja ni su cierre.
     function puedeQuitar() {
       const rec = pendiente()
-      // 10 minutos entre la primera y la última falla seguida, y la última reciente.
       // Solo con id: una sin id no se puede comprobar (ver quitarSinVenta).
-      return !!rec && !!rec.id && deps.online() && rec.falloDesde != null &&
-        falloReciente(rec, reloj()) && rec.ultimoFallo - rec.falloDesde >= FALLA_SERVIDOR_MS
+      if (!rec || !rec.id || !deps.online()) return false
+      if (rec.pasoElPlazo && SIN_PERMISO.includes(rec.codigo)) return true
+      // 10 minutos entre la primera y la última falla seguida, y la última reciente.
+      return rec.falloDesde != null && falloReciente(rec, reloj()) &&
+        rec.ultimoFallo - rec.falloDesde >= FALLA_SERVIDOR_MS
     }
+    // Antes de soltarla se pregunta una vez más. La venta nunca vuelve sola a
+    // Vender: otro dispositivo puede haberla registrado o el cliente pagarla.
+    // -> Promise<boolean> (true solo si la venta quedó guardada aparte)
     function quitarEspera() {
-      const rec = pendiente()
-      if (!puedeQuitar()) return false
-      if (vendida(rec)) { terminarYaCargada(rec.token); return false }
-      if (!soltarFijo(rec) || !devolver(rec.token)) return false
-      cambio({ ticket: true })
-      return true
+      if (!puedeQuitar()) return Promise.resolve(false)
+      const { token } = pendiente()
+      return enSerie(async () => {
+        if (!esEsta(token)) return false
+        const { cobros, p } = puede() ? await listarParaEspera(token) : { cobros: null, p: null }
+        const rec = esEsta(token)
+        if (!rec) return false
+        const suyo = (p && p.cobros.find((c) => c.id === rec.id)) || (cobros && cobros.find((c) => c.id === rec.id)) || null
+        if (suyo && dadoPorRegistrado(suyo)) { await resolverEnlazado(token, suyo); return false }
+        if (vendida(rec)) { terminarYaCargada(token); return false }
+        if (!soltarFijo(rec)) return false
+        // Pagado o para registrar: queda "por registrar", como cualquier apartado.
+        if (suyo && registrableEnServidor(suyo)) {
+          cambiarPendiente(token, { huboApartado: true })
+          if (suyo.estado !== 'acreditado') vigilar(suyo)
+          await aplicarEnEspera(token, { status: 200, cuerpo: { cobro: suyo } })
+          return false
+        }
+        const sacada = quitarPendiente(token)
+        if (!sacada) return false
+        guardarAparte(sacada.ticket, sacada.total)
+        // Sin respuesta, lo último que se sabía: el cobro sigue a la vista.
+        const visto = suyo || (cobros ? null : sacada.cobro)
+        if (abierto(visto)) ponerAbierto(visto)
+        decir(sacada.id, TEXTOS.quitada, true)
+        cambio({ ticket: true })
+        return true
+      }, { deUsuario: true })
     }
 
     // --- crear ---------------------------------------------------------------
@@ -908,7 +961,7 @@
       cambio({ ticket: true })
       const { token, datos } = rec
       let previa = null
-      const cobros = await listarAhora((r) => { previa = r })
+      const cobros = await listarAhora((r) => { previa = r }, { propios: true })
       if (!cobros) { devolver(token); return { tipo: 'error', error: TEXTOS.sinLista } }
       const frenos = frenosPara(datos, cobros, otraVenta)
       if (frenos.length) {
@@ -1059,22 +1112,34 @@
     function describirPendiente(donde) {
       return `No se puede cerrar la caja: hay un cobro pendiente en ${donde}. Terminalo o cancelalo y volvé a intentar.`
     }
+    // Para un cobro que sigue abierto pasado el plazo: no frena, pero se advierte.
+    function avisarPasado(donde) {
+      return `⚠ OJO: hay un cobro sin resolver en ${donde}, ya vencido, que no se pudo confirmar. Antes de cerrar, revisá la actividad de Mercado Pago: puede haberse pagado. El cobro sigue a la vista hasta que se resuelva.`
+    }
+    const dondeEsta = (c) => (c.dispositivo === deps.dispositivo() ? 'este dispositivo' : 'otro dispositivo')
     // -> { bloqueo: texto | null, avisos: [texto] }
     async function revisarCierre(sesionId) {
-      if (pendiente()) return { bloqueo: describirPendiente('este dispositivo'), avisos: [] }
+      const bloqueo = (donde) => ({ bloqueo: describirPendiente(donde), avisos: [] })
       const salida = []
-      let cobros = null
+      let cobros = null, ahora = null
       if (!puede()) {
+        if (pendiente()) return bloqueo('este dispositivo')
         if (recordadas().length || conectadasAhora().length) salida.push(TEXTOS.cierreSinInternet)
       } else {
-        cobros = await listarAhora()
+        cobros = await listarAhora((r) => { ahora = r.cuerpo && r.cuerpo.ahora })
         if (!cobros) salida.push(TEXTOS.cierreSinLista)
       }
-      if (pendiente()) return { bloqueo: describirPendiente('este dispositivo'), avisos: [] }
-      const otro = cobros && cobros.find(abierto)
-      if (otro) {
-        return { bloqueo: describirPendiente(otro.dispositivo === deps.dispositivo() ? 'este dispositivo' : 'otro dispositivo'), avisos: [] }
+      // La espera propia solo se pasa por alto con esta respuesta, que la muestre fuera de plazo.
+      const rec = pendiente()
+      if (rec) {
+        const c = rec.id && cobros ? cobros.find((x) => x.id === rec.id) || rec.cobro : null
+        if (!abierto(c) || !pasoElPlazo(c, ahora)) return bloqueo('este dispositivo')
+        salida.push(avisarPasado('este dispositivo'))
       }
+      const otros = (cobros || []).filter((c) => abierto(c) && !(rec && rec.id === c.id))
+      const vigente = otros.find((c) => !pasoElPlazo(c, ahora))
+      if (vigente) return bloqueo(dondeEsta(vigente))
+      salida.push(...new Set(otros.map((c) => avisarPasado(dondeEsta(c)))))
       const pagados = (cobros || listaSinRegistrar()).filter((c) => !abierto(c) && registrableEnServidor(c) && !yaEsta(c.id) && c.sesion_id === sesionId)
       if (pagados.length) {
         salida.push(`Hay ${pagados.length === 1 ? 'un cobro pagado' : pagados.length + ' cobros pagados'} de esta caja sin registrar. Conviene registrarlo antes de cerrar.`)

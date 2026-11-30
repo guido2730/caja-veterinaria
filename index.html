@@ -2306,8 +2306,13 @@ function mpDlgExistente(r){
   modal(`<h2>Ya hay un cobro</h2><p class="low">${esc(r.error)}</p><div class="line">${mpDescripcion(c)}</div>
     <p class="mut">No se creó un cobro nuevo y la venta sigue cargada.${r.adoptable ? '' : ' ' + MP_MISMA_VENTA}</p>
     <div class="row">${r.adoptable ? mpBoton(abierto ? 'Es esta venta: seguir con ese cobro' : 'Es esta venta: registrarla', `mpAdoptar('${id}')`, false, 'b')
-      : abierto ? mpBoton('Verificar', `closeModal();mp.verificarCobro('${id}')`) + mpBoton('Cancelar cobro', `closeModal();mp.cancelarCobro('${id}')`)
+      : abierto ? mpBoton('Verificar', `closeModal();mp.verificarCobro('${id}')`) + mpBoton('Cancelar cobro', `closeModal();mpCancelarCobro('${id}',${c.dispositivo!==mpDispositivo()})`)
       : mpBoton('Registrar acá', `closeModal();mpRegistrarAca('${id}')`)}${mpBoton('Cerrar', 'closeModal()')}</div>`);
+}
+// ajeno: lo creó otro dispositivo, que puede tener al cliente pagando.
+function mpCancelarCobro(id, ajeno){
+  if(ajeno && !confirm('Este cobro es de otro dispositivo: el cliente de ahí puede estar pagando ahora.\n\n¿Cancelarlo igual?')) return;
+  return mp.cancelarCobro(id);
 }
 // El cobro que ya existe es el de la venta cargada: pasa a ser su espera (y el ticket no queda para cobrarlo otra vez).
 async function mpAdoptar(id){
@@ -2368,8 +2373,8 @@ function mpApartar(){
   if(!mp.apartar() && mp.esperaVisible()) alert('No se pudo dejar el cobro a un lado. Probá "Verificar" y volvé a intentar.');
 }
 function mpQuitarEspera(){
-  if(!confirm('⚠ Quitar la espera NO cancela el cobro: el cliente todavía podría pagarlo.\n\nAntes de cobrar de otra forma, revisá en Mercado Pago que no se haya pagado. Si se paga después, no se registra solo.\n\n¿Quitar la espera igual?')) return;
-  mp.quitarEspera();
+  if(!confirm('⚠ Quitar la espera NO cancela el cobro: el cliente todavía podría pagarlo.\n\nAntes de quitarla se consulta una vez más. Si no figura pagado ni registrado, o no se puede saber, la venta NO vuelve a Vender: queda guardada aparte.\n\nAntes de cobrar de otra forma, revisá Ventas (Historial), porque otro dispositivo puede haberla registrado, y revisá en Mercado Pago que no se haya pagado. Si se paga después, no se registra solo.\n\n¿Quitar la espera igual?')) return;
+  return mp.quitarEspera();
 }
 function mpAbandonar(){
   if(!confirm('Antes de cobrarla de otra forma, revisá en la actividad de Mercado Pago y en las ventas que no se haya pagado. ¿Volver a la venta?')) return;
@@ -2386,6 +2391,8 @@ function mpVerEspera(){ mp.volver(); view = 'vender'; render(); }
 
 /* --- avisos fijos --- */
 function mpBarraHtml(){
+  // Sin cobro-mp.js no hay nombres de tablas: nada sincroniza hasta recargar.
+  if(typeof CobroMP === 'undefined') return '<div class="monob hi" role="alert"><b>Falta una parte de la app: recargá la app</b><p class="low">No cargó cobro-mp.js, así que no se sincroniza con la nube. Con internet, tocá "Recargar".</p><div class="row"><div class="fit"><button class="b" onclick="location.reload()">Recargar</button></div></div></div>';
   if(!mp || !hasAccess() || !mp.hayAlgo()) return '';
   const caja = (titulo, cuerpo, botones, grave, rol) => `<div class="monob${grave ? ' hi' : ''}" role="${rol || 'alert'}">${titulo ? `<b>${titulo}</b>` : ''}${cuerpo}<div class="row">${botones}</div></div>`;
   const linea = (t, clase) => t ? `<p class="${clase || 'low'}">${esc(t)}</p>` : '';
@@ -2410,7 +2417,7 @@ function mpBarraHtml(){
   mp.abiertos().forEach(c => {
     const id = mpId(c.id), quieto = mp.ocupado(c.id);
     out += caja('Cobro pendiente en ' + (c.dispositivo===mpDispositivo() ? 'este dispositivo' : 'otro dispositivo'), mpDescripcion(c) + linea(mp.nota(c.id)),
-      mpBoton('Verificar', `mp.verificarCobro('${id}')`, quieto) + mpBoton('Cancelar cobro', `mp.cancelarCobro('${id}')`, quieto), false, 'status');
+      mpBoton('Verificar', `mp.verificarCobro('${id}')`, quieto) + mpBoton('Cancelar cobro', `mpCancelarCobro('${id}',${c.dispositivo!==mpDispositivo()})`, quieto), false, 'status');
   });
   mp.guardadas().forEach((g, i) => {
     const t = g.ticket || {cart:[]};

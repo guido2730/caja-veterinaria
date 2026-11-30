@@ -5,6 +5,9 @@
 # autorización exige un state propio, vigente y de un solo uso. El aviso de
 # Mercado Pago (mp-webhook) exige la firma con MP_CAJA_WEBHOOK_SECRET.
 
+# El mismo identificador público que está en index.html (SB_URL).
+project_id = "usrbmmnnqecurmvwlodl"
+
 [functions.mp-conectar]
 verify_jwt = false
 
