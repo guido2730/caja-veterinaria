@@ -1,0 +1,400 @@
+// La app (index.html) con el cobro con Mercado Pago: tablas de prueba, la
+// venta manual igual que antes y el registro de un cobro de punta a punta,
+// incluido cerrar la app a mitad de camino.
+// Correr con: node --test test/caja-app.test.mjs
+// La app corre en un vm sin red (ver test/app-sandbox.mjs): nada llega a
+// Supabase ni a Mercado Pago.
+import { test } from 'node:test'
+import assert from 'node:assert/strict'
+import { readFileSync } from 'node:fs'
+
+import { abrirApp, almacen, cobrosFalsos, discoIdb, nubeFalsa, scriptDeApp } from './app-sandbox.mjs'
+
+const leer = (f) => readFileSync(new URL('../' + f, import.meta.url), 'utf8')
+const HTML = leer('index.html')
+const ID = '0f8b3c2e-5d4a-4b6c-9e1f-2a3b4c5d6e7f'
+const TABLAS = ['products', 'services', 'movements', 'sessions', 'stocklog', 'settings', 'photos']
+
+// ---------------------------------------------------------------------------
+// Todo acceso a la base pasa por tabla()
+// ---------------------------------------------------------------------------
+test('index.html: cada .from( de Supabase pasa por tabla() y no hay otra vía a la base', () => {
+  const js = scriptDeApp(HTML)
+  // .from( de Supabase: todo lo que no sea Array.from / Uint8Array.from
+  const froms = [...js.matchAll(/([\w$\])]+)\s*\.\s*from\s*\(/g)]
+  assert.ok(froms.length >= 8)
+  for (const m of froms) {
+    if (['Array', 'Uint8Array'].includes(m[1])) continue
+    const resto = js.slice(m.index + m[0].length)
+    assert.match(resto, /^tabla\(/, 'acceso sin tabla(): ' + js.slice(m.index, m.index + 60))
+  }
+  assert.doesNotMatch(js, /\[\s*['"`]from['"`]\s*\]/)
+  // del cliente de Supabase solo se usan from (con tabla), auth y functions (en mpCobros)
+  const usos = new Set([...js.matchAll(/\bsb\s*\.\s*(\w+)/g)].map((m) => m[1]))
+  assert.deepEqual([...usos].sort(), ['auth', 'from', 'functions'])
+  assert.equal([...js.matchAll(/\.functions\s*\.\s*invoke\s*\(/g)].length, 1)
+  assert.match(js, /const mpCobros = [^\n]*sb\.functions\.invoke\(/)
+  assert.equal([...js.matchAll(/createClient\(/g)].length, 1)
+  for (const prohibido of [/\.rpc\s*\(/, /\bsb\s*\.\s*storage\b/, /\.channel\s*\(/, /realtime/i, /XMLHttpRequest/, /WebSocket/,
+    /EventSource/, /sendBeacon/, /\/rest\/v1/, /\/functions\/v1/]) {
+    assert.doesNotMatch(js, prohibido)
+  }
+  // fetch directo solo a las cotizaciones del dólar
+  for (const m of js.matchAll(/\bfetch\s*\(/g)) {
+    assert.match(js.slice(m.index), /^fetch\s*\(\s*'https:\/\/(dolarapi\.com|api\.argentinadatos\.com)\//)
+  }
+  assert.equal([...js.matchAll(/supabase\.co/g)].length, 1, 'la dirección del proyecto aparece una sola vez (SB_URL)')
+  assert.match(js, /const tabla = k => CobroMP\.nombreTabla\(k, location\.hostname\);/)
+})
+
+test('index.html y sw.js: cobro-mp.js se carga antes del script de la app y queda en caché', () => {
+  const vendor = HTML.indexOf('<script src="vendor/supabase-js-2.58.0.js"></script>')
+  const regla = HTML.indexOf('<script src="cobro-mp.js"></script>')
+  const app = HTML.lastIndexOf('<script>')
+  assert.ok(vendor > 0 && regla > vendor && app > regla)
+  const sw = leer('sw.js')
+  assert.match(sw, /'\.\/cobro-mp\.js'/)
+  assert.match(sw, /const CACHE = 'caja-v31';/)
+})
+
+// ---------------------------------------------------------------------------
+// Tablas de prueba en la app
+// ---------------------------------------------------------------------------
+async function venderAlgo(app) {
+  app.run(`S.sessions.push({id:'s1', openedAt:new Date().toISOString(), opening:0}); persist('sessions');
+    S.products.push({id:'p1', name:'Pipeta', barcode:'1', price:1000, stock:10, foto:1}); persist('products');
+    cart = [{productId:'p1', name:'Pipeta', price:1000, qty:1}]; pay = [{method:'efectivo', amount:0}]; cobrar();`)
+  app.run('fotoMeta.p1 = {ts:1, up:false}; fotos.p1 = "data:image/jpeg;base64,AA"')
+  await app.run('sync(true)')
+}
+
+test('en localhost, la red local o un archivo, solo se tocan las tablas prueba_*', async () => {
+  for (const host of ['localhost', '127.0.0.1', '192.168.0.15', '']) {
+    const app = await abrirApp({ host })
+    await venderAlgo(app)
+    await app.esperar('!fsyncing')
+    const tocadas = new Set(app.nube.tocadas)
+    assert.ok(tocadas.size >= 7, [...tocadas].join())
+    assert.ok([...tocadas].every((t) => t.startsWith('prueba_')), [...tocadas].join())
+    assert.ok(tocadas.has('prueba_photos'))
+    assert.equal(app.nube.tablas.get('prueba_movements').size, 1)
+    app.cerrar()
+  }
+})
+
+test('en GitHub Pages se usan las tablas de siempre', async () => {
+  const app = await abrirApp({ host: 'guido2730.github.io' })
+  await venderAlgo(app)
+  await app.esperar('!fsyncing')
+  const tocadas = new Set(app.nube.tocadas)
+  assert.deepEqual([...tocadas].sort(), [...TABLAS].sort())
+  app.cerrar()
+})
+
+test('si faltan las tablas de prueba, nunca se pasa a las reales y no se registran cobros', async () => {
+  const nube = nubeFalsa({ faltan: TABLAS.map((t) => 'prueba_' + t) })
+  const app = await abrirApp({ nube })
+  await venderAlgo(app)
+  assert.ok(app.nube.tocadas.length > 0)
+  assert.ok(app.nube.tocadas.every((t) => t.startsWith('prueba_')))
+  assert.equal(await app.run('sync(true)'), false)
+  app.cerrar()
+})
+
+test('si cobro-mp.js no cargó, la caja abre y vende, pero no toca ninguna tabla', async () => {
+  const app = await abrirApp({ sinReglas: true })
+  await venderAlgo(app)
+  assert.equal(app.run('S.movements.length'), 1)
+  assert.equal(app.run('syncState'), 'err')
+  assert.deepEqual(app.nube.tocadas, [])
+  app.ctx.__cobro = { id: ID }
+  assert.equal((await app.run('registrarCobro(__cobro)')).resultado, 'error')
+  app.cerrar()
+})
+
+test('sin cobros de Mercado Pago no se llama a ninguna función', async () => {
+  const app = await abrirApp()
+  await venderAlgo(app)
+  assert.deepEqual(app.cobros.llamadas, [])
+  app.cerrar()
+})
+
+// ---------------------------------------------------------------------------
+// La venta manual no cambia
+// ---------------------------------------------------------------------------
+const PRESENTACIONES = `S.sessions.push({id:'s1', openedAt:new Date().toISOString(), opening:0});
+  S.products.push({id:'caja', name:'Pipeta', presentation:'Caja', barcode:'1', price:9000, stock:2, contains:{to:'uni', qty:3}},
+                  {id:'uni', name:'Pipeta', presentation:'Unidad', barcode:'1', price:3000, stock:1},
+                  {id:'x', name:'Collar', barcode:'2', price:500, stock:1});`
+const stock = (app) => JSON.parse(app.run('JSON.stringify(Object.fromEntries(S.products.map(p => [p.id, p.stock])))'))
+
+test('venta manual: abre la presentación que falta, anota la apertura y descuenta', async () => {
+  const app = await abrirApp()
+  app.run(PRESENTACIONES + `cart = [{productId:'uni', name:'Pipeta · Unidad', price:3000, qty:2}]; pay = [{method:'efectivo', amount:0}]; cobrar();`)
+  assert.deepEqual(stock(app), { caja: 1, uni: 2, x: 1 })
+  const log = JSON.parse(app.run('JSON.stringify(S.stocklog.map(e => [e.productId, e.qty, e.reason]))'))
+  assert.deepEqual(log, [['caja', -1, 'Apertura'], ['uni', 3, 'Apertura']])
+  assert.deepEqual(app.toasts, ['Se abrió 1 Caja → +3 Unidad'])
+  const ms = JSON.parse(app.run('JSON.stringify(S.movements)'))
+  assert.equal(ms.length, 1)
+  assert.equal(ms[0].amount, 6000)
+  assert.deepEqual(app.confirms, [])
+  app.cerrar()
+})
+
+test('venta manual: sin stock pregunta; si se cancela no cambia nada, si se acepta queda en 0', async () => {
+  const no = await abrirApp({ confirmar: () => false })
+  no.run(PRESENTACIONES + `cart = [{productId:'uni', name:'Pipeta · Unidad', price:3000, qty:9}, {productId:'x', name:'Collar', price:500, qty:3}]; pay = [{method:'efectivo', amount:0}]; cobrar();`)
+  assert.deepEqual(no.confirms, ['Stock insuficiente en: Pipeta · Unidad, Collar. ¿Cobrar igual? (el stock quedará en 0)'])
+  assert.deepEqual(stock(no), { caja: 2, uni: 1, x: 1 })
+  assert.equal(no.run('S.movements.length + S.stocklog.length'), 0)
+  assert.equal(no.run('cart.length'), 2)
+  no.cerrar()
+
+  const si = await abrirApp({ confirmar: () => true })
+  si.run(PRESENTACIONES + `cart = [{productId:'uni', name:'Pipeta · Unidad', price:3000, qty:9}, {productId:'x', name:'Collar', price:500, qty:3}]; pay = [{method:'efectivo', amount:0}]; cobrar();`)
+  assert.deepEqual(stock(si), { caja: 0, uni: 0, x: 0 })
+  assert.equal(si.run('S.movements.length'), 1)
+  assert.equal(si.run('S.stocklog.length'), 2)
+  si.cerrar()
+})
+
+test('venta manual: al editar devuelve primero el stock y, si se cancela el aviso, deja todo como estaba', async () => {
+  const app = await abrirApp({ confirmar: () => false })
+  app.run(PRESENTACIONES + `cart = [{productId:'x', name:'Collar', price:500, qty:1}]; pay = [{method:'efectivo', amount:0}]; cobrar();`)
+  assert.equal(stock(app).x, 0)
+  app.run(`editarVenta(S.movements[0].id); cart[0].qty = 5; cobrar();`)
+  assert.equal(stock(app).x, 0)
+  assert.equal(app.run('S.movements.filter(m => !m.voided).length'), 1)
+  assert.equal(app.run('editing && editing.saleId === S.movements[0].saleId'), true)
+  app.run(`cart[0].qty = 1; cobrar();`)
+  assert.equal(stock(app).x, 0)
+  const ms = JSON.parse(app.run('JSON.stringify(S.movements.map(m => [!!m.voided, !!m.voidedByEdit, !!m.edited]))'))
+  assert.deepEqual(ms, [[true, true, false], [false, false, true]])
+  app.cerrar()
+})
+
+// ---------------------------------------------------------------------------
+// Registrar un cobro en la app
+// ---------------------------------------------------------------------------
+function cobroDe(dispositivo, resto = {}) {
+  return {
+    id: ID, cuenta: 'b', via: 'qr', monto: 2000, estado: 'acreditado', qr_data: null,
+    venta: {
+      items: [{ productId: 'uni', name: 'Pipeta · Unidad', precio: 1000, cantidad: 2 }],
+      ajuste: 0, cliente: 'Luna', pagos: [{ metodo: 'qr', monto: 2000, auto: true, cuenta: 'b' }],
+    },
+    sesion_id: 's1', dispositivo, registra: null, registrado_en: null, sin_verificar: false, tardio: false,
+    acreditado_en: '2026-11-28T12:05:00.000Z', expira_en: '2026-11-28T12:10:00.000Z', ...resto,
+  }
+}
+
+// Una caja abierta con stock subido a la nube y un cobro acreditado de este dispositivo.
+async function preparar(opciones = {}) {
+  const local = almacen()
+  local.setItem('caja_mp_dispositivo', 'disp-mostrador')
+  const cobros = cobrosFalsos([cobroDe('disp-mostrador')])
+  const app = await abrirApp({ local, cobros, ...opciones })
+  app.run(PRESENTACIONES + `persist('sessions'); persist('products');`)
+  assert.equal(await app.run('sync(true)'), true)
+  return app
+}
+const registrar = (app, opciones) => {
+  app.ctx.__cobro = cobroDe('disp-mostrador')
+  app.ctx.__op = opciones
+  return app.run('registrarCobro(__cobro, __op)')
+}
+const stockNube = (nube) => Object.fromEntries([...nube.tablas.get('prueba_products').values()].map((f) => [f.id, f.data.stock]))
+const ventasNube = (nube) => [...nube.tablas.get('prueba_movements').values()].filter((f) => f.id.startsWith('mp-'))
+
+test('registrarCobro: descuenta, agrega la venta, la sube y avisa; guarda todo en una transacción', async () => {
+  const app = await preparar()
+  const r = await registrar(app)
+  assert.deepEqual({ ...r }, { resultado: 'registrado', avisado: true, guardado: true })
+  // 2 unidades: había 1, se abrió una caja (+3) → 2
+  assert.deepEqual(stock(app), { caja: 1, uni: 2, x: 1 })
+  assert.deepEqual(stockNube(app.nube), { caja: 1, uni: 2, x: 1 })
+  const ms = JSON.parse(app.run('JSON.stringify(S.movements)'))
+  assert.equal(ms.length, 1)
+  assert.equal(ms[0].id, 'mp-' + ID + '-0')
+  assert.equal(ms[0].verified, true)
+  assert.equal(ms[0].mpCobro, ID)
+  assert.equal(ms[0].sessionId, 's1')
+  assert.equal(ventasNube(app.nube).length, 1)
+  assert.deepEqual(app.cobros.llamadas.map((b) => b.accion), ['tomar', 'registrado'])
+  assert.deepEqual(app.cobros.llamadas[0], { accion: 'tomar', id: ID, dispositivo: 'disp-mostrador', forzar: false })
+  assert.ok(app.cobros.filas.get(ID).registrado_en)
+  // productos, stocklog y movimientos en una sola transacción de IndexedDB
+  const junta = app.disco.transacciones.find((t) => t.includes('data:movements') && t.includes('data:products'))
+  assert.deepEqual(junta.sort(), ['data:movements', 'data:products', 'data:stocklog'])
+  assert.equal(app.disco.datos.get('data:movements').length, 1)
+  assert.equal(app.disco.datos.get('data:stocklog').length, 2)
+  // sin preguntar por stock
+  assert.deepEqual(app.confirms, [])
+  // otra vez: solo avisa
+  assert.deepEqual({ ...(await registrar(app)) }, { resultado: 'ya_registrado', avisado: true })
+  assert.deepEqual(stock(app), { caja: 1, uni: 2, x: 1 })
+  app.cerrar()
+})
+
+test('registrarCobro: sin stock no pregunta y deja el stock en 0', async () => {
+  const app = await preparar()
+  app.run(`S.products.forEach(p => { p.stock = 0; }); persist('products');`)
+  assert.equal((await registrar(app)).resultado, 'registrado')
+  assert.deepEqual(stock(app), { caja: 0, uni: 0, x: 0 })
+  assert.deepEqual(app.confirms, [])
+  app.cerrar()
+})
+
+test('registrarCobro: si el registro local falla a mitad de camino, se deshace y se puede reintentar', async () => {
+  const app = await preparar()
+  // falla al mostrar el aviso de la apertura: ya abrió la caja y anotó el stocklog
+  const body = app.ctx.document.body
+  body.appendChild = () => { throw new Error('sin pantalla') }
+  const r = await registrar(app)
+  assert.equal(r.resultado, 'error')
+  assert.deepEqual(stock(app), { caja: 2, uni: 1, x: 1 })
+  assert.equal(app.run('S.stocklog.length + S.movements.length'), 0)
+  await new Promise((r) => setTimeout(r, 20))
+  assert.equal(app.disco.datos.get('data:movements').length, 0)
+  assert.equal(app.disco.datos.get('data:stocklog').length, 0)
+  assert.deepEqual(app.disco.datos.get('data:products').map((p) => p.stock), [2, 1, 1])
+  delete body.appendChild
+  assert.equal((await registrar(app)).resultado, 'registrado')
+  assert.deepEqual(stock(app), { caja: 1, uni: 2, x: 1 })
+  assert.equal(app.run('S.movements.length'), 1)
+  app.cerrar()
+})
+
+test('registrarCobro: dos llamadas a la vez registran una sola vez', async () => {
+  const app = await preparar()
+  const [a, b] = await Promise.all([registrar(app), registrar(app)])
+  assert.equal(a.resultado, 'registrado')
+  assert.equal(b.resultado, 'registrado')
+  assert.equal(app.run('S.movements.length'), 1)
+  assert.deepEqual(stock(app), { caja: 1, uni: 2, x: 1 })
+  assert.equal(app.cobros.llamadas.filter((x) => x.accion === 'tomar').length, 1)
+  app.cerrar()
+})
+
+test('registrarCobro: con una sincronización ya en curso, espera a que termine', async () => {
+  const app = await preparar()
+  app.run('sync(true)')
+  assert.equal(app.run('syncing'), true)
+  assert.equal((await registrar(app)).resultado, 'registrado')
+  assert.equal(ventasNube(app.nube).length, 1)
+  app.cerrar()
+})
+
+test('registrarCobro: sin caja abierta queda pendiente y no toma el cobro', async () => {
+  const app = await preparar()
+  app.run(`S.sessions[0].closedAt = new Date().toISOString(); persist('sessions');`)
+  assert.deepEqual({ ...(await registrar(app)) }, { resultado: 'sin_caja' })
+  assert.deepEqual(app.cobros.llamadas, [])
+  assert.equal(app.run('S.movements.length'), 0)
+  app.cerrar()
+})
+
+test('registrarCobro: sin internet no se registra', async () => {
+  const app = await preparar()
+  app.navegador.onLine = false
+  assert.deepEqual({ ...(await registrar(app)) }, { resultado: 'sin_conexion' })
+  app.navegador.onLine = true
+  app.nube.online = false
+  assert.deepEqual({ ...(await registrar(app)) }, { resultado: 'sin_conexion' })
+  assert.deepEqual(app.cobros.llamadas, [])
+  app.cerrar()
+})
+
+test('registrarCobro: si las funciones no están instaladas, no cambia nada', async () => {
+  const app = await preparar()
+  app.cobros.filas.clear()
+  const r = await registrar(app)
+  assert.equal(r.resultado, 'error')
+  assert.equal(r.status, 404)
+  assert.equal(app.run('S.movements.length'), 0)
+  assert.deepEqual(stock(app), { caja: 2, uni: 1, x: 1 })
+  app.cerrar()
+})
+
+// Cerrar la app: se descartan sus timers y lo que no llegó al disco.
+async function reabrir(app, opciones = {}) {
+  app.cerrar()
+  app.disco.pendientes.length = 0
+  app.disco.retener = false
+  return abrirApp({ disco: app.disco, local: app.local, nube: app.nube, cobros: app.cobros, ...opciones })
+}
+
+test('se cierra la app antes de guardar en el dispositivo: al reabrir registra una sola vez', async () => {
+  const app = await preparar()
+  app.disco.retener = true
+  const pendiente = registrar(app)
+  await app.esperar('S.movements.length === 1')
+  await new Promise((r) => setTimeout(r, 50))
+  assert.equal(app.cobros.filas.get(ID).registra, 'disp-mostrador')
+  assert.equal(ventasNube(app.nube).length, 0)
+  assert.ok(pendiente)
+  const otra = await reabrir(app)
+  assert.equal(otra.run('S.movements.length'), 0)
+  assert.deepEqual(stock(otra), { caja: 2, uni: 1, x: 1 })
+  app.ctx.__cobro = null
+  otra.ctx.__cobro = cobroDe('disp-mostrador')
+  assert.equal((await otra.run('registrarCobro(__cobro)')).resultado, 'registrado')
+  assert.deepEqual(stock(otra), { caja: 1, uni: 2, x: 1 })
+  assert.deepEqual(stockNube(otra.nube), { caja: 1, uni: 2, x: 1 })
+  assert.equal(ventasNube(otra.nube).length, 1)
+  otra.cerrar()
+})
+
+test('se cierra la app después de guardar y antes de subir: al reabrir no se repite', async () => {
+  const app = await preparar()
+  app.cobros.colgar = (b) => { if (b.accion === 'tomar') app.nube.online = false; return false }
+  const r = await registrar(app)
+  assert.deepEqual({ ...r }, { resultado: 'registrado', avisado: false, guardado: true })
+  assert.equal(ventasNube(app.nube).length, 0)
+  app.cobros.colgar = null
+  app.nube.online = true
+  const otra = await reabrir(app)
+  // al abrir subió la venta y el stock descontado
+  assert.equal(ventasNube(otra.nube).length, 1)
+  assert.deepEqual(stockNube(otra.nube), { caja: 1, uni: 2, x: 1 })
+  otra.ctx.__cobro = cobroDe('disp-mostrador')
+  assert.deepEqual({ ...(await otra.run('registrarCobro(__cobro)')) }, { resultado: 'ya_registrado', avisado: true })
+  assert.deepEqual(stock(otra), { caja: 1, uni: 2, x: 1 })
+  assert.equal(otra.run('S.movements.length'), 1)
+  otra.cerrar()
+})
+
+test('se cierra la app después de subir y antes de avisar: al reabrir solo avisa', async () => {
+  const app = await preparar()
+  app.cobros.colgar = (b) => b.accion === 'registrado'
+  registrar(app)
+  await app.esperar('S.movements.length === 1')
+  const fin = Date.now() + 2000
+  while (!app.cobros.llamadas.some((b) => b.accion === 'registrado') && Date.now() < fin) await new Promise((r) => setTimeout(r, 5))
+  assert.equal(ventasNube(app.nube).length, 1)
+  app.cobros.colgar = null
+  const otra = await reabrir(app)
+  otra.ctx.__cobro = cobroDe('disp-mostrador')
+  assert.deepEqual({ ...(await otra.run('registrarCobro(__cobro)')) }, { resultado: 'ya_registrado', avisado: true })
+  assert.deepEqual(stockNube(otra.nube), { caja: 1, uni: 2, x: 1 })
+  assert.equal(ventasNube(otra.nube).length, 1)
+  otra.cerrar()
+})
+
+test('dos dispositivos con el mismo cobro: lo registra uno solo', async () => {
+  const a = await preparar()
+  const localB = almacen()
+  localB.setItem('caja_mp_dispositivo', 'disp-otro')
+  const b = await abrirApp({ local: localB, nube: a.nube, cobros: a.cobros })
+  a.ctx.__cobro = cobroDe('disp-mostrador')
+  b.ctx.__cobro = cobroDe('disp-mostrador')
+  const [ra, rb] = await Promise.all([a.run('registrarCobro(__cobro)'), b.run('registrarCobro(__cobro, {forzar:true})')])
+  assert.deepEqual([ra.resultado, rb.resultado].sort(), ['registrado', 'sin_permiso'].sort())
+  await a.run('sync(true)')
+  await b.run('sync(true)')
+  assert.deepEqual(stockNube(a.nube), { caja: 1, uni: 2, x: 1 })
+  assert.equal(ventasNube(a.nube).length, 1)
+  a.cerrar()
+  b.cerrar()
+})

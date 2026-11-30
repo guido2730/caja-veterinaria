@@ -204,6 +204,8 @@ details{margin-bottom:12px}summary{cursor:pointer;color:var(--ac);font-weight:65
 <dialog id="camdlg"></dialog>
 <!-- supabase-js 2.58.0, copia exacta del paquete de npm (dist/umd/supabase.js). Va en el repo para no depender de un CDN. -->
 <script src="vendor/supabase-js-2.58.0.js"></script>
+<!-- Reglas del cobro con Mercado Pago y nombre de las tablas (sin pantallas ni red propia). -->
+<script src="cobro-mp.js"></script>
 
 <script>
 /* ===== Capa de datos =====
@@ -226,6 +228,13 @@ const DB = {
 };
 const S = { products: DB.load('products'), services: DB.load('services'), movements: DB.load('movements'), sessions: DB.load('sessions'), stocklog: DB.load('stocklog'), settings: DB.load('settings') };
 const persist = k => { DB.save(k, S[k]); scheduleSync(); };
+/* Guarda varias tablas juntas: en IndexedDB en una sola transacción (si la app se cierra a mitad, al reabrir no queda stock
+   descontado sin su venta). Sin IndexedDB se escribe en el orden recibido. Devuelve una promesa que falla si no se pudo guardar. */
+function persistJuntas(ks){
+  const p = idbOK ? idbSetMany(ks.map(k => ['data:'+k, S[k]])) : new Promise(res => { ks.forEach(k => localStorage.setItem('caja_'+k, JSON.stringify(S[k]))); res(); });
+  scheduleSync();
+  return p.catch(e => { storeFail(e); throw e; });
+}
 
 const uid = () => (crypto.randomUUID ? crypto.randomUUID() : String(Date.now()+Math.random()));
 const $ = s => document.querySelector(s);
@@ -305,10 +314,15 @@ const SB_URL = 'https://usrbmmnnqecurmvwlodl.supabase.co';
 const SB_KEY = 'sb_publishable_K_VS1SvQAQhkPw3Ja71irQ_GwH2JoSd'; // clave pública: está pensada para ir en el código
 let sb = null;
 try{ if(window.supabase) sb = window.supabase.createClient(SB_URL, SB_KEY); }catch(e){}
+/* Nombre de cada tabla en Supabase: TODO acceso a la base pasa por acá. La caja publicada (GitHub Pages) usa las tablas de
+   siempre; en cualquier otro lado (localhost, la red local, un archivo) solo las prueba_*, sin pasar nunca a las reales.
+   La regla está en cobro-mp.js; si ese archivo no cargó, la sincronización falla en vez de adivinar. */
+const tabla = k => CobroMP.nombreTabla(k, location.hostname);
 const COLS = ['products','services','movements','sessions','stocklog','settings'];
 let syncedOnce = false;   // true cuando ya se intentó bajar los datos de la nube (o no hay nube): recién ahí es seguro abrir caja
 let user = null, syncing = false, again = false, againPull = false, syncTimer = null, syncState = 'ok';
 let lastPull = 0;   // cuándo terminó la última bajada: al volver a primer plano no se repite antes de 10 s
+let syncMissing = false;   // en esta sincronización faltó alguna tabla en Supabase (se salteó): no cuenta como completa
 let stockMerged = false;   // en la última subida se unió stock con otro dispositivo: hay que redibujar
 let loggingOut = false;   // mientras se cierra la sesión no se sincroniza: sin sesión Supabase responde vacío sin error
 const NEVER_EMPTY = ['movements','sessions','settings'];   // tablas que en uso normal nunca quedan vacías
@@ -377,7 +391,7 @@ async function mergeRemoteProducts(map){
   const ids = S.products.filter(d => map[d.id] !== undefined && map[d.id] !== JSON.stringify(d)).map(d => d.id);
   let merged = false;
   for(const part of chunks(ids, 200)){
-    const { data, error } = await sb.from('products').select('id,data').in('id', part);
+    const { data, error } = await sb.from(tabla('products')).select('id,data').in('id', part);
     if(error) throw error;
     (data || []).forEach(r => {
       const rj = JSON.stringify(r.data); if(rj === map[r.id]) return;   // la nube no cambió desde la última sincronización
@@ -400,7 +414,7 @@ const verOf = t => { const n = Date.parse(t); return isNaN(n) ? null : n; };
 async function fetchAll(k, cols){
   let rows = [];
   for(let from = 0;; from += 1000){
-    const { data, error } = await sb.from(k).select(cols).order('id').range(from, from+999);
+    const { data, error } = await sb.from(tabla(k)).select(cols).order('id').range(from, from+999);
     if(error) throw error;
     rows = rows.concat(data || []);
     if(!data || data.length < 1000) break;
@@ -415,19 +429,19 @@ async function pushOne(k){
   const del = Object.keys(map).filter(id => !(id in cur));
   for(const part of chunks(up, 400)){
     const stamp = new Date().toISOString();
-    const { error } = await sb.from(k).upsert(part.map(d => ({id:d.id, data:d, updated_at:stamp})));
+    const { error } = await sb.from(tabla(k)).upsert(part.map(d => ({id:d.id, data:d, updated_at:stamp})));
     if(error) throw error;
     part.forEach(d => { map[d.id] = cur[d.id]; vers[d.id] = verOf(stamp); }); saveMap(k, map);
   }
   for(const part of chunks(del, 200)){
-    const { error } = await sb.from(k).delete().in('id', part);
+    const { error } = await sb.from(tabla(k)).delete().in('id', part);
     if(error) throw error;
     part.forEach(id => { delete map[id]; delete vers[id]; }); saveMap(k, map);
   }
 }
 async function pushAll(){
   for(const k of COLS){
-    try{ await pushOne(k); }catch(e){ if(!missingTable(e)) throw e; console.warn('Falta la tabla en Supabase:', k); }
+    try{ await pushOne(k); }catch(e){ if(!missingTable(e)) throw e; console.warn('Falta la tabla en Supabase:', k); syncMissing = true; }
   }
 }
 async function pullOne(k){
@@ -439,7 +453,7 @@ async function pullOne(k){
     const need = heads.filter(h => known[h.id] === undefined || vers0[h.id] == null || verOf(h.updated_at) !== vers0[h.id]).map(h => h.id);
     const needSet = new Set(need), got = {};
     for(const part of chunks(need, 150)){
-      const { data, error } = await sb.from(k).select('id,data,updated_at').in('id', part);
+      const { data, error } = await sb.from(tabla(k)).select('id,data,updated_at').in('id', part);
       if(error) throw error;
       (data || []).forEach(r => got[r.id] = r);
     }
@@ -480,19 +494,22 @@ async function pullOne(k){
 }
 async function pullAll(){
   for(const k of COLS){
-    try{ await pullOne(k); }catch(e){ if(!missingTable(e)) throw e; console.warn('Falta la tabla en Supabase:', k); }
+    try{ await pullOne(k); }catch(e){ if(!missingTable(e)) throw e; console.warn('Falta la tabla en Supabase:', k); syncMissing = true; }
   }
 }
 
+// Devuelve true solo si se subió (y, con pull, se bajó) todo, sin tablas faltantes. Si ya había una en curso devuelve false.
 async function sync(pull){
-  if(!sb || !user || loggingOut) return;
-  if(!navigator.onLine){ setStatus('off'); if(!syncedOnce){ syncedOnce = true; if(!dlg.open) render(); } return; }
-  if(syncing){ again = true; if(pull) againPull = true; return; }
-  syncing = true; setStatus('sync');
+  if(!sb || !user || loggingOut) return false;
+  if(!navigator.onLine){ setStatus('off'); if(!syncedOnce){ syncedOnce = true; if(!dlg.open) render(); } return false; }
+  if(syncing){ again = true; if(pull) againPull = true; return false; }
+  syncing = true; setStatus('sync'); syncMissing = false;
+  let ok = false;
   const before = pull ? JSON.stringify(COLS.map(k => S[k])) : null;
   try{
     await pushAll();
     if(pull && !loggingOut && user) await pullAll();
+    ok = !syncMissing && (!pull || (!loggingOut && !!user));
     setStatus('ok');
     if(stockMerged){ stockMerged = false; if(!pull && !dlg.open && view==='stock') render(); }
     const first = pull && !syncedOnce; if(pull){ syncedOnce = true; lastPull = Date.now(); }
@@ -502,6 +519,7 @@ async function sync(pull){
   syncing = false;
   // si mientras tanto se pidió bajar datos (ej. recién se ingresó), se baja de verdad: no alcanza con subir
   if(again){ const p = againPull; again = againPull = false; if(p) sync(true); else scheduleSync(); }
+  return ok;
 }
 
 async function refreshUser(){
@@ -597,6 +615,8 @@ const idbOpen = () => idbConn || (idbConn = new Promise((res,rej) => { let r; tr
 const idbGet = async k => { const db = await idbOpen(); return new Promise((res,rej) => { const q = db.transaction('kv').objectStore('kv').get(k); q.onsuccess = () => res(q.result); q.onerror = () => rej(q.error); }); };
 const idbDel = async k => { const db = await idbOpen(); return new Promise((res,rej) => { const t = db.transaction('kv','readwrite'); t.objectStore('kv').delete(k); t.oncomplete = () => res(); t.onerror = () => rej(t.error); }); };
 const idbSet = async (k,v) => { const db = await idbOpen(); return new Promise((res,rej) => { const t = db.transaction('kv','readwrite'); t.objectStore('kv').put(v,k); t.oncomplete = () => res(); t.onerror = () => rej(t.error); }); };
+// Varias claves en UNA transacción: o quedan guardadas todas o ninguna.
+const idbSetMany = async kv => { const db = await idbOpen(); return new Promise((res,rej) => { const t = db.transaction('kv','readwrite'), o = t.objectStore('kv'); kv.forEach(([k,v]) => o.put(v,k)); t.oncomplete = () => res(); t.onerror = () => rej(t.error); t.onabort = () => rej(t.error || new Error('Se canceló el guardado.')); }); };
 const snapshot = () => JSON.stringify({version:1, exportedAt:new Date().toISOString(), data:{products:S.products, services:S.services, movements:S.movements, sessions:S.sessions, stocklog:S.stocklog, settings:S.settings}}, null, 1);
 /* Respaldo cifrado: AES-256-GCM, clave derivada con PBKDF2 (SHA-256). La clave del respaldo se guarda solo en este
    dispositivo (IndexedDB local, no se sincroniza) para poder respaldar sola al cerrar el día. Sin clave no se respalda:
@@ -1169,23 +1189,32 @@ function toast(text){
   document.body.appendChild(t); setTimeout(() => t.remove(), 5000);
 }
 function qty(i,d){ cart[i].qty+=d; if(cart[i].qty<1) cart.splice(i,1); drawCart(); }
+/* Descuento de stock de una venta (la manual y la de un cobro con Mercado Pago). Si falta stock de una presentación, se abre la más
+   grande que la contiene (caja → blister → unidad). Si después de abrir todavía falta, `seguir(faltantes)` decide: si devuelve false
+   no se descuenta nada y se devuelve false (quien llama restaura el stock). Sin `seguir` se sigue igual y el stock queda en 0.
+   `log` anota cada apertura (por defecto logStock, que guarda). No guarda los productos: eso lo hace quien llama. */
+function descontarStock(lines, seguir, log){
+  log = log || logStock;
+  const opened = [];
+  lines.forEach(l => { const p = l.productId && S.products.find(x => x.id===l.productId); if(p) autoOpen(p, l.qty, opened); });
+  const low = lines.filter(l => l.productId && (S.products.find(p=>p.id===l.productId)||{stock:0}).stock < l.qty);
+  if(low.length && seguir && !seguir(low)) return false;
+  opened.forEach(o => { log(o.from, -o.n, 'Apertura', 'abierta automáticamente en una venta'); log(o.to, o.add, 'Apertura', 'de ' + o.n + ' ' + (o.from.presentation || o.from.name) + ' (venta)'); });
+  if(opened.length) toast(opened.map(o => 'Se abrió ' + o.n + ' ' + (o.from.presentation || o.from.name) + ' → +' + o.add + ' ' + (o.to.presentation || o.to.name)).join(' · '));
+  lines.forEach(l => { if(l.productId){ const p=S.products.find(x=>x.id===l.productId); if(p) p.stock=Math.max(0,p.stock-l.qty); } });
+  return true;
+}
 function cobrar(){
   if(!cart.length) return;
   const {total} = totals();
   const extra = pay.slice(1).filter(p => p.amount>0);
   const first = r2(total - extra.reduce((a,p)=>a+p.amount,0));
   if(first<=0){ alert('Los pagos superan el total de la venta.'); return; }
-  // si falta stock de una presentación, se abre la más grande que la contiene (caja → blister → unidad)
-  const snap = S.products.map(p => [p, p.stock]), opened = [];
+  const snap = S.products.map(p => [p, p.stock]);
   // al editar, primero se devuelve el stock de la venta original
   const old = editing ? S.movements.filter(x => x.saleId===editing.saleId && !x.voided) : [];
   old.forEach(x => (x.items||[]).forEach(i => { const p = i.productId && S.products.find(q => q.id===i.productId); if(p) p.stock += i.qty; }));
-  cart.forEach(l => { const p = l.productId && S.products.find(x => x.id===l.productId); if(p) autoOpen(p, l.qty, opened); });
-  const low = cart.filter(l => l.productId && (S.products.find(p=>p.id===l.productId)||{stock:0}).stock < l.qty);
-  if(low.length && !confirm('Stock insuficiente en: '+low.map(l=>l.name).join(', ')+'. ¿Cobrar igual? (el stock quedará en 0)')){ snap.forEach(([p, s]) => { p.stock = s; }); return; }
-  opened.forEach(o => { logStock(o.from, -o.n, 'Apertura', 'abierta automáticamente en una venta'); logStock(o.to, o.add, 'Apertura', 'de ' + o.n + ' ' + (o.from.presentation || o.from.name) + ' (venta)'); });
-  if(opened.length) toast(opened.map(o => 'Se abrió ' + o.n + ' ' + (o.from.presentation || o.from.name) + ' → +' + o.add + ' ' + (o.to.presentation || o.to.name)).join(' · '));
-  cart.forEach(l => { if(l.productId){ const p=S.products.find(x=>x.id===l.productId); if(p) p.stock=Math.max(0,p.stock-l.qty); } });
+  if(!descontarStock(cart, low => confirm('Stock insuficiente en: '+low.map(l=>l.name).join(', ')+'. ¿Cobrar igual? (el stock quedará en 0)'))){ snap.forEach(([p, s]) => { p.stock = s; }); return; }
   const saleId = uid(), ts = editing ? editing.ts : new Date().toISOString(), sessionId = openSession().id;
   const concept = 'Venta' + (adj ? ` (${adj>0?'+':''}${adj}%)` : '');
   const parts = [{method:pay[0].method, amount:first, account:pay[0].account}, ...extra.map(p=>({method:p.method, amount:p.amount, account:p.account}))];
@@ -1315,12 +1344,12 @@ async function photoSync(){
   fsyncing = true;
   try{
     let del = []; try{ del = JSON.parse(localStorage.getItem('caja_foto_del')) || []; }catch(e){}
-    if(del.length){ const { error } = await sb.from('photos').delete().in('id', del); if(error) throw error; localStorage.removeItem('caja_foto_del'); }
+    if(del.length){ const { error } = await sb.from(tabla('photos')).delete().in('id', del); if(error) throw error; localStorage.removeItem('caja_foto_del'); }
     const conFoto = S.products.filter(p => p.foto);
     // subir las que solo están en este dispositivo
     for(const p of conFoto){
       const m = fotoMeta[p.id]; if(!m || m.up || m.ts < p.foto || !fotos[p.id]) continue;
-      const { error } = await sb.from('photos').upsert({id:p.id, data:{img:fotos[p.id], ts:m.ts}, updated_at:new Date().toISOString()});
+      const { error } = await sb.from(tabla('photos')).upsert({id:p.id, data:{img:fotos[p.id], ts:m.ts}, updated_at:new Date().toISOString()});
       if(error) throw error;
       m.up = true; idbSet('foto:' + p.id, {img:fotos[p.id], ts:m.ts, up:true}).catch(() => {});
     }
@@ -1328,7 +1357,7 @@ async function photoSync(){
     const need = conFoto.filter(p => { const m = fotoMeta[p.id]; return !m || m.ts < p.foto; }).map(p => p.id);
     let got = 0;
     for(const part of chunks(need, 15)){
-      const { data, error } = await sb.from('photos').select('id,data').in('id', part);
+      const { data, error } = await sb.from(tabla('photos')).select('id,data').in('id', part);
       if(error) throw error;
       for(const r of data || []){
         const d = r.data || {}; if(!d.img) continue;
@@ -1373,8 +1402,9 @@ function vStock(){
 }
 let useMode = false;
 function flash(text, bad){ const m = $('#msg'); if(!m) return; m.textContent = text; m.style.color = bad ? 'var(--bad)' : ''; }
+const stockEntry = (p, qty, reason, note) => ({id:uid(), ts:new Date().toISOString(), productId:p.id, name:pname(p), qty, reason, note:note||'', by:localStorage.getItem('caja_user_email')||''});
 function logStock(p, qty, reason, note){
-  S.stocklog.push({id:uid(), ts:new Date().toISOString(), productId:p.id, name:pname(p), qty, reason, note:note||'', by:localStorage.getItem('caja_user_email')||''});
+  S.stocklog.push(stockEntry(p, qty, reason, note));
   persist('stocklog');
 }
 /* Búsqueda por texto (nombre, presentación, categoría o código; sin tildes ni mayúsculas). Solo muestra y elige: el modo de
@@ -2051,6 +2081,49 @@ function exportCsv(){
   const q = v => '"'+String(v??'').replace(/"/g,'""')+'"';
   const rows = [['fecha','tipo','concepto','cliente','medio','cuenta','verificado','monto','anulado','detalle'].join(',')].concat(S.movements.map(m => [m.ts,m.type,m.concept,m.who||'',m.method,m.account?accLabel(m.account):'',m.verified?'si':'',m.amount,m.voided?'si':'',(m.items||[]).map(i=>i.qty+'x '+i.name).join('; ')].map(q).join(',')));
   const a = document.createElement('a'); a.href = URL.createObjectURL(new Blob(['﻿'+rows.join('\n')],{type:'text/csv'})); a.download = 'movimientos-caja.csv'; a.click();
+}
+
+/* ===== COBRO CON MERCADO PAGO =====
+   Base para cobrar con QR o posnet: las reglas están en cobro-mp.js y acá se conectan con los datos de la app. Nada de esto corre
+   solo ni al abrir: sin cobros de Mercado Pago la caja funciona como siempre. */
+// Identificador de este dispositivo para el servidor (el que creó el cobro es el que lo registra). Lo comparten sus pestañas.
+const mpDispositivo = () => CobroMP.dispositivo(localStorage, window.crypto);
+// Única llamada a la función mp-cobros: devuelve { status, cuerpo } (también con 4xx/5xx) o { red: true } si no hubo respuesta.
+const mpCobros = (accion, datos) => CobroMP.invocar(sb && sb.functions ? (n, o) => sb.functions.invoke(n, o) : null, 'mp-cobros', Object.assign({accion}, datos));
+/* Sincroniza (sube y baja) y espera a que termine. sync() no espera a una sincronización que ya está en curso: acá se espera a que
+   termine y se hace otra completa, así lo bajado es posterior al pedido. true solo si todo salió bien. */
+async function syncEspera(){
+  for(let i = 0; syncing && i < 300; i++) await new Promise(r => setTimeout(r, 100));   // hasta 30 s
+  if(syncing) return false;
+  return (await sync(true)) === true;
+}
+/* Registra en este dispositivo la venta de un cobro: descuenta stock sin preguntar (la plata ya entró: si falta, queda en 0) y agrega
+   los movimientos, todo sincrónico, y lo guarda junto. Si algo falla a mitad de camino se deshace en memoria y no se guarda nada. */
+function mpRegistrarLocal(cobro, movs){
+  const snap = S.products.map(p => [p, p.stock]), nLog = S.stocklog.length, nMov = S.movements.length;
+  try{
+    descontarStock(movs[0].items, null, (p, qty, reason, note) => S.stocklog.push(stockEntry(p, qty, reason, note)));
+    S.movements.push(...movs);
+  }catch(e){ snap.forEach(([p, s]) => { p.stock = s; }); S.stocklog.length = nLog; S.movements.length = nMov; throw e; }
+  // primero los movimientos: sin IndexedDB, una venta sin descontar es menos grave que descontar dos veces
+  return persistJuntas(['movements','products','stocklog']);
+}
+let mpMotor = null;
+/* registrarCobro(cobro, {forzar}) → Promise<{resultado, avisado?, guardado?, status?, error?}>; resultado es uno de
+   CobroMP.RESULTADOS. No redibuja: lo hace quien llama. */
+function registrarCobro(cobro, opts){
+  if(typeof CobroMP === 'undefined') return Promise.resolve({resultado:'error', error:'No se cargó cobro-mp.js: recargá la app.'});
+  if(!mpMotor) mpMotor = CobroMP.crearRegistro({
+    sincronizar: syncEspera,
+    movimientos: () => S.movements,
+    sesiones: () => S.sessions,
+    guardados: async () => idbOK ? idbGet('data:movements') : DB.load('movements'),
+    servidor: mpCobros,
+    dispositivo: mpDispositivo,
+    registrarLocal: mpRegistrarLocal,
+    locks: navigator.locks,
+  });
+  return mpMotor.registrar(cobro, opts);
 }
 
 boot();
