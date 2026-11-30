@@ -229,9 +229,12 @@ const DB = {
 const S = { products: DB.load('products'), services: DB.load('services'), movements: DB.load('movements'), sessions: DB.load('sessions'), stocklog: DB.load('stocklog'), settings: DB.load('settings') };
 const persist = k => { DB.save(k, S[k]); scheduleSync(); };
 /* Guarda varias tablas juntas: en IndexedDB en una sola transacción (si la app se cierra a mitad, al reabrir no queda stock
-   descontado sin su venta). Sin IndexedDB se escribe en el orden recibido. Devuelve una promesa que falla si no se pudo guardar. */
-function persistJuntas(ks){
-  const p = idbOK ? idbSetMany(ks.map(k => ['data:'+k, S[k]])) : new Promise(res => { ks.forEach(k => localStorage.setItem('caja_'+k, JSON.stringify(S[k]))); res(); });
+   descontado sin su venta). `extra` son pares [clave, valor] propios que viajan en la misma transacción (en localStorage van
+   primero, como "caja_<clave>"). Sin IndexedDB se escribe en el orden recibido. Devuelve una promesa que falla si no se pudo guardar. */
+function persistJuntas(ks, extra){
+  extra = extra || [];
+  const p = idbOK ? idbSetMany(extra.concat(ks.map(k => ['data:'+k, S[k]])))
+    : new Promise(res => { extra.forEach(([k, v]) => localStorage.setItem('caja_'+k, JSON.stringify(v))); ks.forEach(k => localStorage.setItem('caja_'+k, JSON.stringify(S[k]))); res(); });
   scheduleSync();
   return p.catch(e => { storeFail(e); throw e; });
 }
@@ -2097,27 +2100,31 @@ async function syncEspera(){
   if(syncing) return false;
   return (await sync(true)) === true;
 }
+/* Marca "este cobro ya se registró en este dispositivo" (clave mp:<id>). Se guarda en la misma transacción que la venta y nada más
+   la escribe ni la borra: las otras pestañas reescriben las ventas guardadas con su memoria, pero la marca queda. */
+const mpMarca = async id => idbOK ? ((await idbGet('mp:' + id)) || null) : JSON.parse(localStorage.getItem('caja_mp:' + id) || 'null');
 /* Registra en este dispositivo la venta de un cobro: descuenta stock sin preguntar (la plata ya entró: si falta, queda en 0) y agrega
-   los movimientos, todo sincrónico, y lo guarda junto. Si algo falla a mitad de camino se deshace en memoria y no se guarda nada. */
-function mpRegistrarLocal(cobro, movs){
+   los movimientos, todo sincrónico, y lo guarda junto con su marca. Si algo falla a mitad de camino se deshace en memoria y no se
+   guarda nada. */
+function mpRegistrarLocal(cobro, movs, marca){
   const snap = S.products.map(p => [p, p.stock]), nLog = S.stocklog.length, nMov = S.movements.length;
   try{
     descontarStock(movs[0].items, null, (p, qty, reason, note) => S.stocklog.push(stockEntry(p, qty, reason, note)));
     S.movements.push(...movs);
   }catch(e){ snap.forEach(([p, s]) => { p.stock = s; }); S.stocklog.length = nLog; S.movements.length = nMov; throw e; }
-  // primero los movimientos: sin IndexedDB, una venta sin descontar es menos grave que descontar dos veces
-  return persistJuntas(['movements','products','stocklog']);
+  // sin IndexedDB va primero la marca y después los movimientos: una venta sin descontar es menos grave que descontar dos veces
+  return persistJuntas(['movements','products','stocklog'], [['mp:' + cobro.id, marca]]);
 }
 let mpMotor = null;
-/* registrarCobro(cobro, {forzar}) → Promise<{resultado, avisado?, guardado?, status?, error?}>; resultado es uno de
-   CobroMP.RESULTADOS. No redibuja: lo hace quien llama. */
+/* registrarCobro(cobro, {forzar, revisado}) → Promise<{resultado, avisado?, guardado?, status?, error?}>; resultado es uno de
+   CobroMP.RESULTADOS. revisado: solo cuando una persona revisó un 'revisar'. No redibuja: lo hace quien llama. */
 function registrarCobro(cobro, opts){
   if(typeof CobroMP === 'undefined') return Promise.resolve({resultado:'error', error:'No se cargó cobro-mp.js: recargá la app.'});
   if(!mpMotor) mpMotor = CobroMP.crearRegistro({
     sincronizar: syncEspera,
     movimientos: () => S.movements,
     sesiones: () => S.sessions,
-    guardados: async () => idbOK ? idbGet('data:movements') : DB.load('movements'),
+    marca: mpMarca,
     servidor: mpCobros,
     dispositivo: mpDispositivo,
     registrarLocal: mpRegistrarLocal,

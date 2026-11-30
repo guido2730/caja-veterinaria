@@ -231,15 +231,32 @@
   // deps:
   //   sincronizar() -> Promise<boolean>   (true solo si subió y bajó todo)
   //   movimientos() / sesiones()          (los de la app, en memoria)
-  //   guardados?() -> Promise<movimientos | null>  (lo guardado en el dispositivo: lo ve otra pestaña)
+  //   marca(id) -> Promise<{ ts } | null>  (la marca guardada junto con la venta; ver abajo)
   //   servidor(accion, datos) -> Promise<{ status, cuerpo } | { red }>
   //   dispositivo() -> string
-  //   registrarLocal(cobro, movimientos) -> Promise (sincrónico hasta devolver la promesa del guardado)
-  //   ahora?() -> ISO   locks? (navigator.locks)   esperaBloqueo? (ms)
+  //   registrarLocal(cobro, movimientos, marca) -> Promise (sincrónico hasta devolver la promesa del
+  //     guardado; guarda la marca en la misma transacción que la venta y el stock)
+  //   ahora?() -> ISO   reloj?() -> ms   locks? (navigator.locks)   esperaBloqueo? (ms)   vidaMarca? (ms)
+  // Marca: cada registro guarda "este cobro ya se registró en este dispositivo"
+  // en una clave propia que nada más escribe. Las pestañas comparten lo
+  // guardado pero no la memoria, y la bajada de una pestaña reescribe las
+  // ventas guardadas con lo que ella tiene en memoria: la marca es lo único
+  // que sobrevive a eso. Con marca y sin la venta en memoria no se registra
+  // nunca solo: 'en_curso' mientras la marca es reciente (otra pestaña la
+  // está subiendo) y después 'revisar' (hace falta que alguien mire el stock y
+  // las ventas). Solo { revisado: true } la saltea.
   // Resultado: { resultado } con resultado en RESULTADOS; 'registrado' y
   // 'ya_registrado' traen avisado (el servidor lo anotó), 'registrado' también
   // guardado (quedó guardado en el dispositivo), 'error' trae status y error.
-  const RESULTADOS = Object.freeze(['registrado', 'ya_registrado', 'sin_caja', 'sin_permiso', 'sin_conexion', 'en_curso', 'error'])
+  const RESULTADOS = Object.freeze(['registrado', 'ya_registrado', 'sin_caja', 'sin_permiso', 'sin_conexion', 'en_curso', 'revisar', 'error'])
+  // Lo que se espera a que otra pestaña suba una venta marcada antes de pedir que alguien la revise.
+  const VIDA_MARCA_MS = 5 * MIN
+
+  // Con marca y sin la venta: 'en_curso' si es reciente; si no, 'revisar'.
+  function estadoMarca(marca, ahoraMs, vida = VIDA_MARCA_MS) {
+    const ts = marca && Number(marca.ts)
+    return Number.isFinite(ts) && ahoraMs - ts < vida ? 'en_curso' : 'revisar'
+  }
 
   function cobroInvalido(cobro) {
     if (!cobro || typeof cobro.id !== 'string' || !UUID.test(cobro.id)) return 'El cobro no es válido.'
@@ -273,6 +290,7 @@
 
   function crearRegistro(deps) {
     const ahora = deps.ahora || (() => new Date().toISOString())
+    const reloj = deps.reloj || (() => Date.now())
     const enCurso = new Map()
     let cola = Promise.resolve()
 
@@ -299,27 +317,33 @@
       if (!sesion) return { sinCaja: true }
       const movs = movimientosDeCobro(cobro, ahora(), sesion.id)
       try {
-        return { guardado: Promise.resolve(deps.registrarLocal(cobro, movs)) }
+        return { guardado: Promise.resolve(deps.registrarLocal(cobro, movs, { ts: reloj() })) }
       } catch (e) {
         return { error: e }
       }
     }
 
-    async function correr(cobro, forzar) {
+    // Si hay marca de este cobro y la venta no está en memoria, por qué no se registra; si no, null.
+    async function frenoPorMarca(id) {
+      if (yaRegistrado(deps.movimientos(), id)) return null
+      let m
+      try {
+        m = await deps.marca(id)
+      } catch (e) {
+        return { resultado: 'error', error: 'No se pudo leer lo guardado en este dispositivo. Probá de nuevo.' }
+      }
+      if (!m || yaRegistrado(deps.movimientos(), id)) return null
+      return { resultado: estadoMarca(m, reloj(), deps.vidaMarca || VIDA_MARCA_MS) }
+    }
+
+    async function correr(cobro, forzar, revisado) {
       const id = cobro.id, disp = deps.dispositivo()
       if (typeof disp !== 'string' || !ID_DISPOSITIVO.test(disp)) return { resultado: 'error', error: 'No se reconoce el dispositivo.' }
       // 1
       if (!(await intentar(deps.sincronizar))) return { resultado: 'sin_conexion' }
       // 2
-      let otraPestana = false
-      if (!yaRegistrado(deps.movimientos(), id) && deps.guardados) {
-        let g = null
-        try { g = await deps.guardados() } catch (e) { g = null }
-        otraPestana = yaRegistrado(g, id)
-      }
+      if (!revisado) { const f = await frenoPorMarca(id); if (f) return f }
       if (yaRegistrado(deps.movimientos(), id)) return { resultado: 'ya_registrado', avisado: await avisar(id, disp) }
-      // Lo guardó otra pestaña que todavía no lo subió: que lo termine ella.
-      if (otraPestana) return { resultado: 'en_curso' }
       if (!sesionDestino(deps.sesiones(), cobro.sesion_id)) return { resultado: 'sin_caja' }
       // 3
       const t = await pedir('tomar', { id, dispositivo: disp, forzar: forzar === true })
@@ -328,6 +352,8 @@
         return { resultado: 'error', status: t.status, error: t.cuerpo && typeof t.cuerpo.error === 'string' ? t.cuerpo.error : null }
       }
       if (!t.cuerpo || t.cuerpo.ok !== true) return { resultado: 'sin_permiso' }
+      // La marca otra vez, justo antes del paso 4 (sin bloqueo entre pestañas, otra pudo registrar mientras se tomaba).
+      if (!revisado) { const f = await frenoPorMarca(id); if (f) return f }
       // 4
       const paso = registrarAhora(cobro)
       if (paso.ya) {
@@ -347,12 +373,14 @@
     // Una llamada repetida para el mismo cobro mientras corre devuelve la misma
     // promesa; los registros de esta pestaña van de a uno, y entre pestañas
     // con navigator.locks.
-    function registrar(cobro, { forzar = false } = {}) {
+    // { revisado: true } solo cuando una persona revisó que la venta falta (después de 'revisar').
+    function registrar(cobro, { forzar = false, revisado = false } = {}) {
       const problema = cobroInvalido(cobro)
       if (problema) return Promise.resolve({ resultado: 'error', error: problema })
+      if (typeof deps.marca !== 'function') return Promise.resolve({ resultado: 'error', error: 'Falta la marca de registro.' })
       if (enCurso.has(cobro.id)) return enCurso.get(cobro.id)
       const p = cola
-        .then(() => conBloqueo(deps.locks, () => correr(cobro, forzar), deps.esperaBloqueo || ESPERA_BLOQUEO_MS))
+        .then(() => conBloqueo(deps.locks, () => correr(cobro, forzar, revisado === true), deps.esperaBloqueo || ESPERA_BLOQUEO_MS))
         .catch((e) => ({ resultado: 'error', error: String((e && e.message) || e) }))
       cola = p
       enCurso.set(cobro.id, p)
@@ -365,8 +393,8 @@
 
   const api = Object.freeze({
     nombreTabla, totalCobro, ventaParaCobro, movimientosDeCobro, yaRegistrado, sesionDestino,
-    registroAutomatico, dispositivo, nuevoDispositivo, invocar, crearRegistro,
-    RESULTADOS, METODO_POR_VIA, ID_DISPOSITIVO, CLAVE_DISPOSITIVO,
+    registroAutomatico, dispositivo, nuevoDispositivo, invocar, crearRegistro, estadoMarca,
+    RESULTADOS, VIDA_MARCA_MS, METODO_POR_VIA, ID_DISPOSITIVO, CLAVE_DISPOSITIVO,
   })
   raiz.CobroMP = api
   if (typeof module === 'object' && module && module.exports) module.exports = api

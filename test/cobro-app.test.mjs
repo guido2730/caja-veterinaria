@@ -590,8 +590,9 @@ function nube() {
 function dispositivoFalso({ servidor, cloud = nube(), id = 'disp-1', sesiones = [{ id: 's1' }], locks, ...resto } = {}) {
   const d = {
     id, cloud, sesiones, movements: [], stock: new Map(cloud.stock), base: new Map(cloud.stock),
-    registros: 0, llamadas: [], online: true, guardado: null,
+    registros: 0, llamadas: [], online: true, guardado: null, marcas: resto.marcas || new Map(),
   }
+  delete resto.marcas
   d.motor = crearRegistro({
     async sincronizar() {
       d.llamadas.push('sincronizar')
@@ -614,11 +615,13 @@ function dispositivoFalso({ servidor, cloud = nube(), id = 'disp-1', sesiones = 
     servidor: (accion, datos) => { d.llamadas.push(accion); return servidor.pedir(accion, datos) },
     dispositivo: () => d.id,
     ahora: () => '2026-11-28T12:30:00.000Z',
-    registrarLocal(cobro, movs) {
+    marca: async (cid) => { await tick(); return d.marcas.get(cid) ?? null },
+    registrarLocal(cobro, movs, marca) {
       d.llamadas.push('registrarLocal')
       if (d.romperLocal) throw new Error('roto')
       for (const l of movs[0].items) if (l.productId) d.stock.set(l.productId, Math.max(0, (d.stock.get(l.productId) ?? 0) - l.qty))
       d.movements.push(...movs)
+      d.marcas.set(cobro.id, marca)
       d.registros++
       return d.guardado ?? Promise.resolve()
     },
@@ -729,6 +732,7 @@ test('registrar: la comprobación y el registro local van en un mismo paso, sin 
     sesiones: () => { marcar(); return sesiones },
     servidor: (a, x) => servidor.pedir(a, x),
     dispositivo: () => 'disp-1',
+    marca: async () => null,
     ahora: () => 'T',
     registrarLocal(cobro, movs) {
       // lo último que se leyó para decidir no dejó pasar ni un microtask
@@ -813,7 +817,7 @@ test('registrar: si falla la sincronización final o el aviso, queda registrado 
 })
 
 test('registrar: una falla en cualquier paso, y el reintento, registran una sola vez', async () => {
-  const pasos = ['sincronizar1', 'tomar', 'registrarLocal', 'sincronizar2', 'registrado']
+  const pasos = ['sincronizar1', 'marca', 'tomar', 'registrarLocal', 'sincronizar2', 'registrado']
   for (const paso of pasos) {
     for (const modo of ['falla', 'tira']) {
       const servidor = servidorDeCobros([cobroDe()])
@@ -836,9 +840,14 @@ test('registrar: una falla en cualquier paso, y el reintento, registran una sola
         },
         dispositivo: () => 'disp-1',
         ahora: () => 'T',
-        registrarLocal(cobro, movs) {
+        async marca(cid) {
+          if (debeFallar('marca')) throw new Error('x')
+          return d.marcas.get(cid) ?? null
+        },
+        registrarLocal(cobro, movs, marca) {
           if (debeFallar('registrarLocal')) throw new Error('x')
           d.movements.push(...movs)
+          d.marcas.set(cobro.id, marca)
           d.registros++
         },
       })
@@ -917,16 +926,62 @@ test('registrar: dos pestañas del mismo dispositivo a la vez registran una sola
   assert.deepEqual(locks.pedidos, ['caja-mp-registro', 'caja-mp-registro'])
 })
 
-test('registrar: sin bloqueo entre pestañas, lo guardado por la otra frena el registro', async () => {
+test('registrar: guarda una marca con la venta, con la hora del registro', async () => {
+  const servidor = servidorDeCobros([cobroDe()])
+  const d = dispositivoFalso({ servidor, reloj: () => 1234 })
+  assert.equal((await d.motor.registrar(cobroDe())).resultado, 'registrado')
+  assert.deepEqual(d.marcas.get(ID), { ts: 1234 })
+})
+
+test('registrar: con marca de otra pestaña y sin la venta en memoria no registra: en_curso y después revisar', async () => {
+  const marcas = new Map([[ID, { ts: 1000 }]])
+  let ahora = 1000 + 60 * 1000
   const servidor = servidorDeCobros([cobroDe({ registra: 'disp-1' })])
-  const guardadosOtraPestana = movimientosDeCobro(cobroDe(), 'otra')
-  const d = dispositivoFalso({ servidor, guardados: async () => guardadosOtraPestana })
+  const d = dispositivoFalso({ servidor, marcas, reloj: () => ahora })
   assert.deepEqual(await d.motor.registrar(cobroDe()), { resultado: 'en_curso' })
+  assert.deepEqual(await d.motor.registrar(cobroDe(), { forzar: true }), { resultado: 'en_curso' })
+  ahora = 1000 + 5 * MIN
+  assert.deepEqual(await d.motor.registrar(cobroDe()), { resultado: 'revisar' })
+  assert.deepEqual(await d.motor.registrar(cobroDe(), { forzar: true }), { resultado: 'revisar' })
   assert.deepEqual(servidor.llamadas, [])
   assert.equal(d.registros, 0)
-  // si lo guardado no se puede leer, se sigue como siempre
-  const e = dispositivoFalso({ servidor, guardados: async () => { throw new Error('idb') } })
-  assert.equal((await e.motor.registrar(cobroDe())).resultado, 'registrado')
+  // una persona revisó que la venta falta: se registra una vez
+  assert.equal((await d.motor.registrar(cobroDe(), { revisado: true })).resultado, 'registrado')
+  assert.equal((await d.motor.registrar(cobroDe(), { revisado: true })).resultado, 'ya_registrado')
+  assert.equal(d.registros, 1)
+})
+
+test('registrar: si la venta marcada llega con la sincronización, solo avisa', async () => {
+  const servidor = servidorDeCobros([cobroDe({ registra: 'disp-1' })])
+  const cloud = nube()
+  for (const m of movimientosDeCobro(cobroDe(), 'otra')) cloud.movements.set(m.id, m)
+  const d = dispositivoFalso({ servidor, cloud, marcas: new Map([[ID, { ts: 0 }]]) })
+  assert.deepEqual(await d.motor.registrar(cobroDe()), { resultado: 'ya_registrado', avisado: true })
+  assert.equal(d.registros, 0)
+})
+
+test('registrar: si la marca aparece mientras se tomaba (sin bloqueo entre pestañas), no registra', async () => {
+  const servidor = servidorDeCobros([cobroDe()])
+  const d = dispositivoFalso({ servidor, reloj: () => 5000 })
+  servidor.fallar((accion) => { if (accion === 'tomar') d.marcas.set(ID, { ts: 4000 }); return null })
+  assert.deepEqual(await d.motor.registrar(cobroDe()), { resultado: 'en_curso' })
+  assert.equal(d.registros, 0)
+})
+
+test('registrar: si no se puede leer la marca, no registra', async () => {
+  const servidor = servidorDeCobros([cobroDe()])
+  const d = dispositivoFalso({ servidor, marca: async () => { throw new Error('idb') } })
+  const r = await d.motor.registrar(cobroDe())
+  assert.equal(r.resultado, 'error')
+  assert.deepEqual(servidor.llamadas, [])
+  assert.equal(d.registros, 0)
+})
+
+test('estadoMarca: reciente en_curso; vieja o sin hora, revisar', () => {
+  assert.equal(CobroMP.estadoMarca({ ts: 1000 }, 1000 + 5 * MIN - 1), 'en_curso')
+  assert.equal(CobroMP.estadoMarca({ ts: 1000 }, 1000 + 5 * MIN), 'revisar')
+  assert.equal(CobroMP.estadoMarca({}, 1000), 'revisar')
+  assert.equal(CobroMP.estadoMarca({ ts: 1000 }, 1500, 100), 'revisar')
 })
 
 test('registrar: si la otra pestaña no suelta el bloqueo, se avisa en_curso', async () => {
@@ -971,9 +1026,16 @@ test('registrar: sin ventas de Mercado Pago no se toca nada (no hay llamadas aut
   crearRegistro({
     sincronizar: async () => { llamadas.push('s'); return true },
     movimientos: () => [], sesiones: () => [], servidor: async () => { llamadas.push('x') },
-    dispositivo: () => 'd', registrarLocal: () => {},
+    dispositivo: () => 'd', registrarLocal: () => {}, marca: async () => { llamadas.push('m') },
   })
   assert.deepEqual(llamadas, [])
+})
+
+test('registrar: sin la dependencia de la marca no registra nada', async () => {
+  const servidor = servidorDeCobros([cobroDe()])
+  const d = dispositivoFalso({ servidor, marca: undefined })
+  assert.equal((await d.motor.registrar(cobroDe())).resultado, 'error')
+  assert.deepEqual(d.llamadas, [])
 })
 
 test('registrar: el cobro de 10 minutos atrás acreditado tarde lo puede registrar con forzar', async () => {

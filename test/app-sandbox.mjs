@@ -128,6 +128,18 @@ function consulta(nube, nombre) {
   return b
 }
 
+// navigator.locks compartido entre dos pestañas: uno por vez, en orden.
+export function locksCompartidos() {
+  let cola = Promise.resolve()
+  return {
+    request(_nombre, _opciones, cb) {
+      const p = cola.then(() => cb())
+      cola = p.then(() => {}, () => {})
+      return p
+    },
+  }
+}
+
 // mp-cobros de mentira con las reglas de tomar y registrado.
 export function cobrosFalsos(cobros = []) {
   const filas = new Map(cobros.map((c) => [c.id, structuredClone(c)]))
@@ -169,6 +181,7 @@ export function cobrosFalsos(cobros = []) {
 export async function abrirApp({
   host = 'localhost', html, disco = discoIdb(), local = almacen(), nube = nubeFalsa(), cobros = cobrosFalsos(),
   confirmar = () => true, conSesion = true, locks, online = true, crypto: cripto = globalThis.crypto, sinReglas = false,
+  sinIdb = false,
 } = {}) {
   const avisos = [], toasts = [], confirms = [], errores = []
   const elementos = new Map()
@@ -196,7 +209,7 @@ export async function abrirApp({
   const timers = new Set()
   const ctx = vm.createContext({
     document: documento, navigator: navegador, localStorage: local, location: { hostname: host },
-    indexedDB: indexedDbFalsa(disco), IDBKeyRange, crypto: cripto, supabase,
+    indexedDB: sinIdb ? undefined : indexedDbFalsa(disco), IDBKeyRange, crypto: cripto, supabase,
     console: { log() {}, info() {}, warn() {}, error: (...a) => errores.push(a) },
     alert: (t) => avisos.push(t), confirm: (t) => { confirms.push(t); return confirmar(t) },
     setTimeout: (f, ms) => { const t = setTimeout(f, ms); t.unref(); timers.add(t); return t },

@@ -8,7 +8,7 @@ import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
 
-import { abrirApp, almacen, cobrosFalsos, discoIdb, nubeFalsa, scriptDeApp } from './app-sandbox.mjs'
+import { abrirApp, almacen, cobrosFalsos, locksCompartidos, nubeFalsa, scriptDeApp } from './app-sandbox.mjs'
 
 const leer = (f) => readFileSync(new URL('../' + f, import.meta.url), 'utf8')
 const HTML = leer('index.html')
@@ -224,9 +224,10 @@ test('registrarCobro: descuenta, agrega la venta, la sube y avisa; guarda todo e
   assert.deepEqual(app.cobros.llamadas.map((b) => b.accion), ['tomar', 'registrado'])
   assert.deepEqual(app.cobros.llamadas[0], { accion: 'tomar', id: ID, dispositivo: 'disp-mostrador', forzar: false })
   assert.ok(app.cobros.filas.get(ID).registrado_en)
-  // productos, stocklog y movimientos en una sola transacción de IndexedDB
+  // productos, stocklog, movimientos y la marca del cobro en una sola transacción de IndexedDB
   const junta = app.disco.transacciones.find((t) => t.includes('data:movements') && t.includes('data:products'))
-  assert.deepEqual(junta.sort(), ['data:movements', 'data:products', 'data:stocklog'])
+  assert.deepEqual(junta.sort(), ['data:movements', 'data:products', 'data:stocklog', 'mp:' + ID])
+  assert.ok(Number.isFinite(app.disco.datos.get('mp:' + ID).ts))
   assert.equal(app.disco.datos.get('data:movements').length, 1)
   assert.equal(app.disco.datos.get('data:stocklog').length, 2)
   // sin preguntar por stock
@@ -396,5 +397,68 @@ test('dos dispositivos con el mismo cobro: lo registra uno solo', async () => {
   assert.deepEqual(stockNube(a.nube), { caja: 1, uni: 2, x: 1 })
   assert.equal(ventasNube(a.nube).length, 1)
   a.cerrar()
+  b.cerrar()
+})
+
+// ---------------------------------------------------------------------------
+// Dos pestañas del mismo dispositivo
+// ---------------------------------------------------------------------------
+// A registra y no llega a subir; B (abierta antes, sin la venta en memoria)
+// sincroniza: su bajada reescribe lo guardado con su memoria.
+async function dosPestanas(opciones = {}) {
+  const locks = locksCompartidos()
+  const a = await preparar({ locks, ...opciones })
+  const b = await abrirApp({ disco: a.disco, local: a.local, nube: a.nube, cobros: a.cobros, locks, ...opciones })
+  a.cobros.colgar = (body) => { if (body.accion === 'tomar') a.nube.online = false; return false }
+  assert.deepEqual({ ...(await registrar(a)) }, { resultado: 'registrado', avisado: false, guardado: true })
+  a.cobros.colgar = null
+  a.nube.online = true
+  a.cerrar() // sin el reintento automático de A: la subida queda pendiente
+  b.ctx.__cobro = cobroDe('disp-mostrador')
+  return { a, b }
+}
+
+for (const sinIdb of [false, true]) {
+  const modo = sinIdb ? ' (sin IndexedDB)' : ''
+  test('dos pestañas: la segunda no vuelve a registrar lo que la primera guardó y no subió' + modo, async () => {
+    const { a, b } = await dosPestanas({ sinIdb })
+    assert.equal(b.run('idbOK'), !sinIdb)
+    const rb = await b.run('registrarCobro(__cobro)')
+    assert.equal(rb.resultado, 'en_curso')
+    assert.equal(b.run('S.movements.filter(m => m.mpCobro).length'), 0)
+    assert.equal(a.cobros.llamadas.filter((x) => x.accion === 'tomar').length, 1)
+    // A sube: una venta y el stock bajó una sola vez
+    assert.equal(await a.run('sync(true)'), true)
+    await b.run('sync(true)')
+    assert.deepEqual(stockNube(a.nube), { caja: 1, uni: 2, x: 1 })
+    assert.equal(ventasNube(a.nube).length, 1)
+    assert.deepEqual({ ...(await b.run('registrarCobro(__cobro)')) }, { resultado: 'ya_registrado', avisado: true })
+    await b.run('sync(true)')
+    assert.deepEqual(stockNube(a.nube), { caja: 1, uni: 2, x: 1 })
+    assert.equal(ventasNube(a.nube).length, 1)
+    b.cerrar()
+  })
+}
+
+test('dos pestañas: si la primera se cerró sin subir, la venta se pierde de este dispositivo y se pide revisar', async () => {
+  const { a, b } = await dosPestanas()
+  // A se cerró. B guarda su memoria: lo que A había guardado (venta y stock) ya no está en el dispositivo.
+  assert.equal((await b.run('registrarCobro(__cobro)')).resultado, 'en_curso')
+  await new Promise((r) => setTimeout(r, 30))
+  assert.equal(a.disco.datos.get('data:movements').filter((m) => m.mpCobro).length, 0)
+  assert.deepEqual(a.disco.datos.get('data:products').map((p) => p.stock), [2, 1, 1])
+  assert.equal(ventasNube(a.nube).length, 0)
+  // pasado el tiempo de espera, no se registra solo: hace falta que alguien lo revise
+  const marca = a.disco.datos.get('mp:' + ID)
+  assert.ok(marca && marca.ts)
+  marca.ts -= 10 * 60 * 1000
+  assert.deepEqual({ ...(await b.run('registrarCobro(__cobro)')) }, { resultado: 'revisar' })
+  assert.deepEqual({ ...(await b.run('registrarCobro(__cobro, {forzar:true})')) }, { resultado: 'revisar' })
+  assert.equal(b.run('S.movements.filter(m => m.mpCobro).length'), 0)
+  // alguien revisó y confirma que falta: se registra una vez
+  assert.equal((await b.run('registrarCobro(__cobro, {revisado:true})')).resultado, 'registrado')
+  assert.deepEqual(stockNube(b.nube), { caja: 1, uni: 2, x: 1 })
+  assert.equal(ventasNube(b.nube).length, 1)
+  assert.equal((await b.run('registrarCobro(__cobro)')).resultado, 'ya_registrado')
   b.cerrar()
 })
