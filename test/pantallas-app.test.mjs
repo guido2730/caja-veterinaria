@@ -479,7 +479,8 @@ test('funciones quitadas con una espera: a los 10 minutos se puede quitar, con c
   await app.run('mpQuitarEspera()')
   assert.equal(pend(app), null)
   assert.equal(app.run('cart.length'), 0, 'sin poder comprobar, la venta no vuelve a Vender')
-  assert.match(barra(app), /Venta sin cobrar guardada/)
+  assert.match(barra(app), /Venta guardada: puede estar cobrada/)
+  assert.doesNotMatch(barra(app), /Venta sin cobrar/)
   assert.match(barra(app), /guardada aparte.*Ventas.*Mercado Pago/s)
   assert.doesNotMatch(barra(app), /Cobro en espera/)
   await app.run('cerrarDlg()')
@@ -716,7 +717,7 @@ test('aviso de plata: fijo y visible en todas las pantallas, con Verificar, Canc
   }
   assert.match(barra(app), /monob hi/)
   assert.match(barra(app), /mp\.verificarCobro/)
-  assert.match(barra(app), /mp\.cancelarCobro/)
+  assert.match(barra(app), /mpCancelarAviso/)
   manejadoresValidos(app, barra(app))
   app.run(`mpDescartarAviso('${UUID(1)}')`)
   assert.match(app.confirms.at(-1), /todavía podría pagar/)
@@ -1106,5 +1107,264 @@ for (const [valor, texto] of [['ok', /quedó conectada/], ['error', /No se pudo 
 test('sin ?mp no se toca la dirección', async () => {
   const app = await abrir({ semilla: false })
   assert.deepEqual(app.direcciones, [])
+  app.cerrar()
+})
+
+// ---------------------------------------------------------------------------
+// Volver a la app con una espera sin id
+// ---------------------------------------------------------------------------
+test('volver a la app reinicia el espaciado aunque se haya bajado hace instantes', async () => {
+  const app = await abrir()
+  app.run('globalThis.__reanudadas = 0; const original = mp.reanudar; mp = { ...mp, reanudar(){ __reanudadas++; return original && original() } }')
+  const visibilidad = app.escuchasDoc.find(([t]) => t === 'visibilitychange')[1]
+  app.run('lastPull = Date.now()')
+  visibilidad()
+  assert.equal(app.run('__reanudadas'), 1)
+  await app.run('mpArrancar()')
+  assert.equal(app.run('__reanudadas'), 2, 'también al arrancar o recuperar internet')
+  app.cerrar()
+})
+
+// ---------------------------------------------------------------------------
+// Venta guardada que puede estar cobrada
+// ---------------------------------------------------------------------------
+const guardadaEn = (app, sinCobrar) => app.local.setItem('caja_mp_ventas_guardadas', JSON.stringify([
+  { ticket: { cart: [{ productId: 'uni', name: 'Pipeta · Unidad', price: 3000, qty: 2 }], pay: [{ method: 'qr', amount: 0, account: 'b' }], adj: 0, who: 'Luna' }, total: 6000, ts: 1, ...(sinCobrar === undefined ? {} : { sinCobrar }) },
+]))
+
+for (const [nombre, marca] of [['sin la marca (guardado viejo)', undefined], ['marcada como dudosa', false]]) {
+  test(`venta guardada ${nombre}: dice que puede estar cobrada y cargarla pide confirmación`, async () => {
+    let si = false
+    const app = await abrir({ confirmar: () => si })
+    guardadaEn(app, marca)
+    app.run('mpPintar()')
+    assert.match(barra(app), /Venta guardada: puede estar cobrada/)
+    assert.doesNotMatch(barra(app), /sin cobrar/i)
+    assert.match(barra(app), /Antes de cargarla o cobrarla, revisá Ventas \(Historial\) y la actividad de Mercado Pago/)
+    app.run('mpCargarGuardada(0)')
+    assert.equal(app.confirms.length, 1)
+    assert.match(app.confirms[0], /Ventas.*Mercado Pago/s)
+    assert.equal(app.run('cart.length'), 0, 'sin el sí no se carga')
+    app.run('mpQuitarGuardada(0)')
+    assert.match(app.confirms.at(-1), /puede estar cobrada/i)
+    assert.doesNotMatch(app.confirms.at(-1), /No está cobrada/)
+    si = true
+    app.run('mpCargarGuardada(0)')
+    assert.equal(app.run('cart[0].qty'), 2)
+    app.cerrar()
+  })
+}
+
+test('venta guardada probada sin cobrar: se carga sin preguntar, como antes', async () => {
+  const app = await abrir()
+  guardadaEn(app, true)
+  app.run('mpPintar()')
+  assert.match(barra(app), /Venta sin cobrar guardada/)
+  assert.doesNotMatch(barra(app), /puede estar cobrada/)
+  app.run('mpCargarGuardada(0)')
+  assert.deepEqual(app.confirms, [])
+  assert.equal(app.run('cart[0].qty'), 2)
+  app.cerrar()
+})
+
+// ---------------------------------------------------------------------------
+// Confirmaciones al cancelar
+// ---------------------------------------------------------------------------
+const botonDe = (html, texto) => new RegExp(`onclick="([^"]*)"[^>]*>${texto}<`).exec(html)[1]
+const cancelaciones = (app) => app.cobros.llamadas.filter((b) => b.accion === 'cancelar').length
+
+for (const [nombre, dispositivo] of [['propio', DISP], ['de otro dispositivo', 'disp-otro']]) {
+  test(`el "Cancelar" de "Ojo: revisá este cobro" pide confirmación (cobro ${nombre})`, async () => {
+    let si = false
+    const app = await abrir({ confirmar: () => si })
+    const c = cobroAjeno(5, { estado: 'pendiente', dispositivo })
+    app.cobros.filas.set(c.id, c)
+    app.local.setItem('caja_mp_avisos', JSON.stringify({ [c.id]: { id: c.id, cobro: c, texto: VIVA, error: null } }))
+    app.run('mpPintar()')
+    const boton = botonDe(barra(app), 'Cancelar')
+    manejadoresValidos(app, barra(app))
+    await app.run(boton)
+    assert.equal(app.confirms.length, 1)
+    assert.match(app.confirms[0], /Cancelar/)
+    if (dispositivo === DISP) assert.doesNotMatch(app.confirms[0], /otro dispositivo/)
+    else assert.match(app.confirms[0], /otro dispositivo.*puede estar pagando ahora/s)
+    assert.equal(cancelaciones(app), 0, 'sin el sí no se cancela')
+    si = true
+    await app.run(boton)
+    assert.equal(cancelaciones(app), 1)
+    app.cerrar()
+  })
+}
+
+test('"Cancelar cobro" de la espera: la propia no pregunta; la de un cobro de otro dispositivo sí', async () => {
+  let si = false
+  const app = await enEspera({ confirmar: () => si })
+  const boton = () => botonDe(app.html('#app'), 'Cancelar cobro')
+  const rec = pend(app)
+  app.local.setItem('caja_mp_pendiente', JSON.stringify({ ...rec, cobro: { ...rec.cobro, dispositivo: 'disp-otro' } }))
+  await app.run(boton())
+  assert.equal(app.confirms.length, 1)
+  assert.match(app.confirms[0], /otro dispositivo.*puede estar pagando ahora/s)
+  assert.equal(cancelaciones(app), 0)
+  app.local.setItem('caja_mp_pendiente', JSON.stringify(rec))
+  await app.run(boton())
+  assert.equal(app.confirms.length, 1, 'la propia no pregunta')
+  assert.equal(cancelaciones(app), 1)
+  app.cerrar()
+})
+
+// ---------------------------------------------------------------------------
+// El cierre no se saltea un aviso que apareció después
+// ---------------------------------------------------------------------------
+const cerrada = (app) => !!app.run('S.sessions[0].closedAt')
+// Abre el diálogo de cierre diciendo que sí a lo que muestre.
+async function conCierreAbierto(cobros = []) {
+  const r = { si: true }
+  const servidor = servidorFalso({ cobros })
+  const app = await abrir({ servidor, confirmar: () => r.si })
+  await app.run('cerrarDlg()')
+  assert.ok(abrioCierre(app))
+  return { app, servidor, r, filas: servidor.falso.filas, vistos: app.confirms.length }
+}
+
+test('cierre: un cobro pagado que aparece con el diálogo abierto frena una vez y vuelve a preguntar', async () => {
+  const { app, filas, r, vistos } = await conCierreAbierto()
+  assert.equal(vistos, 0)
+  filas.set(UUID(3), cobroAjeno(3))
+  r.si = false
+  await app.run('cerrarCaja()')
+  assert.equal(app.confirms.length, 1)
+  assert.match(app.confirms[0], /información nueva[\s\S]*sin registrar[\s\S]*¿Cerrar la caja igual\?/)
+  assert.ok(!cerrada(app))
+  assert.ok(abrioCierre(app), 'el diálogo sigue abierto con lo cargado')
+  r.si = true
+  await app.run('cerrarCaja()')
+  assert.ok(cerrada(app))
+  assert.equal(app.confirms.length, 2, 'una sola pregunta más')
+  app.cerrar()
+})
+
+test('cierre: con los mismos avisos que se vieron alcanza una sola confirmación', async () => {
+  const { app, vistos } = await conCierreAbierto([cobroAjeno(3)])
+  assert.equal(vistos, 1)
+  await app.run('cerrarCaja()')
+  assert.ok(cerrada(app))
+  assert.equal(app.confirms.length, 1)
+  app.cerrar()
+})
+
+test('cierre: otro cobro con el mismo texto, o el mismo con un aviso más grave, vuelve a preguntar', async () => {
+  const otro = await conCierreAbierto([cobroAjeno(3)])
+  otro.filas.delete(UUID(3))
+  otro.filas.set(UUID(4), cobroAjeno(4))
+  otro.r.si = false
+  await otro.app.run('cerrarCaja()')
+  assert.equal(otro.app.confirms.length, 2)
+  assert.ok(!cerrada(otro.app))
+  otro.app.cerrar()
+
+  const servidor = servidorFalso()
+  const viejo = cobroAjeno(5, { estado: 'pendiente' })
+  let cobros = [viejo]
+  servidor.respuestas.listar = () => ({ status: 200, cuerpo: { cobros, ahora: '2026-11-28T12:16:00.000Z' } })
+  let si = true
+  const app = await abrir({ servidor, confirmar: () => si })
+  await app.run('cerrarDlg()')
+  assert.ok(abrioCierre(app))
+  cobros = [cobroAjeno(5)]
+  si = false
+  await app.run('cerrarCaja()')
+  assert.equal(app.confirms.length, 2)
+  assert.match(app.confirms[1], /sin registrar/)
+  assert.ok(!cerrada(app))
+  app.cerrar()
+})
+
+test('cierre: si no se puede consultar o se corta internet recién al confirmar, se avisa antes de cerrar', async () => {
+  for (const [cortar, texto] of [[({ servidor }) => { servidor.listarFalla = true }, /No se pudo consultar/], [({ app }) => { app.navegador.onLine = false }, /Sin internet/]]) {
+    const caso = await conCierreAbierto()
+    cortar(caso)
+    caso.r.si = false
+    await caso.app.run('cerrarCaja()')
+    assert.match(caso.app.confirms.at(-1), texto)
+    assert.ok(!cerrada(caso.app))
+    caso.r.si = true
+    await caso.app.run('cerrarCaja()')
+    assert.ok(cerrada(caso.app))
+    caso.app.cerrar()
+  }
+})
+
+test('cierre: menos avisos no vuelve a preguntar', async () => {
+  const { app, filas } = await conCierreAbierto([cobroAjeno(3), cobroAjeno(4, { cuenta: 'a' })])
+  filas.delete(UUID(4))
+  await app.run('cerrarCaja()')
+  assert.ok(cerrada(app))
+  assert.equal(app.confirms.length, 1)
+  app.cerrar()
+})
+
+test('cierre: si falta la nota de la diferencia, al reintentar no se repite la pregunta ya aceptada', async () => {
+  const { app, filas } = await conCierreAbierto()
+  filas.set(UUID(3), cobroAjeno(3))
+  app.el('#cnt').value = '10'
+  await app.run('cerrarCaja()')
+  assert.equal(app.confirms.length, 1)
+  assert.match(app.avisos.at(-1), /Escribí una nota/)
+  assert.ok(!cerrada(app))
+  app.el('#cnote').value = 'sobra'
+  await app.run('cerrarCaja()')
+  assert.ok(cerrada(app))
+  assert.equal(app.confirms.length, 1)
+  app.cerrar()
+})
+
+test('cierre: lo visto en un diálogo anterior no vale para el siguiente', async () => {
+  const { app, filas, r } = await conCierreAbierto([cobroAjeno(3)])
+  app.run('closeModal()')
+  filas.delete(UUID(3))
+  await app.run('cerrarDlg()')
+  filas.set(UUID(3), cobroAjeno(3))
+  r.si = false
+  await app.run('cerrarCaja()')
+  assert.equal(app.confirms.length, 2)
+  assert.ok(!cerrada(app))
+  app.cerrar()
+})
+
+// ---------------------------------------------------------------------------
+// Con la app real: una subida colgada no traba la cola de registro
+// ---------------------------------------------------------------------------
+test('registro con una subida que no responde: falla limpio, no sincroniza en paralelo y al soltarse registra una sola vez', async () => {
+  const servidor = servidorFalso({ cobros: [cobroAjeno(3)] })
+  const app = await abrir({ servidor })
+  await app.run('mp.refrescar()')
+  // los plazos largos, 100 veces más cortos; las esperas de 100 ms de syncEspera, casi nada
+  const normal = app.ctx.setTimeout
+  app.ctx.setTimeout = (f, ms) => normal(f, ms >= 1000 ? ms / 100 : 0)
+  let soltar, colgadas = 0
+  const traba = new Promise((r) => { soltar = r })
+  app.nube.colgar = (tabla, op) => (op === 'upsert' && /movements$/.test(tabla) ? (colgadas++, traba) : null)
+  const cobro = JSON.stringify(cobroAjeno(3))
+  const motor = () => app.run(`registrarCobro(${cobro}, {forzar:true})`).then((r) => ({ ...r }))
+  const limite = (p) => Promise.race([p, new Promise((r) => setTimeout(() => r({ resultado: 'COLGADO' }), 4000))])
+
+  assert.deepEqual(await limite(motor()), { resultado: 'registrado', avisado: false, guardado: true, trabado: true })
+  assert.equal(app.run('syncing'), true, 'sync() sigue tomada: no se toca')
+  assert.deepEqual(await limite(motor()), { resultado: 'sin_conexion', trabado: true })
+  assert.equal(colgadas, 1, 'no se abrió una segunda sincronización en paralelo')
+  assert.ok(!acciones(app).includes('registrado'))
+
+  app.nube.colgar = null
+  soltar()
+  await app.esperar('!syncing')
+  await new Promise((r) => setTimeout(r, 30))
+  assert.ok(!acciones(app).includes('registrado'), 'terminar tarde no avisa por su cuenta')
+  assert.deepEqual(await limite(motor()), { resultado: 'ya_registrado', avisado: true })
+  assert.equal(app.run('S.movements.length'), 1)
+  assert.deepEqual(stock(app), { uni: 4, x: 1 })
+  const nube = (t) => [...app.nube.tablas.get('prueba_' + t).values()]
+  assert.equal(nube('movements').length, 1)
+  assert.equal(nube('products').find((f) => f.id === 'uni').data.stock, 4)
   app.cerrar()
 })

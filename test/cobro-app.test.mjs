@@ -593,8 +593,10 @@ function dispositivoFalso({ servidor, cloud = nube(), id = 'disp-1', sesiones = 
     registros: 0, llamadas: [], online: true, guardado: null, marcas: resto.marcas || new Map(),
   }
   delete resto.marcas
+  const envolver = resto.envolverSync || ((f) => f)
+  delete resto.envolverSync
   d.motor = crearRegistro({
-    async sincronizar() {
+    sincronizar: envolver(async () => {
       d.llamadas.push('sincronizar')
       await tick()
       if (!d.online) return false
@@ -609,7 +611,7 @@ function dispositivoFalso({ servidor, cloud = nube(), id = 'disp-1', sesiones = 
       d.stock = new Map(cloud.stock)
       d.base = new Map(cloud.stock)
       return true
-    },
+    }),
     movimientos: () => d.movements,
     sesiones: () => d.sesiones,
     servidor: (accion, datos) => { d.llamadas.push(accion); return servidor.pedir(accion, datos) },
@@ -1130,4 +1132,81 @@ test('registrar: el cobro de 10 minutos atrás acreditado tarde lo puede registr
   const servidor = servidorDeCobros([c])
   const d = dispositivoFalso({ servidor })
   assert.equal((await d.motor.registrar(c, { forzar: true })).resultado, 'registrado')
+})
+
+// ---------------------------------------------------------------------------
+// Una sincronización que no responde no traba los registros siguientes
+// ---------------------------------------------------------------------------
+// dispositivoFalso con la sincronización reemplazable.
+function conSincro(servidor) {
+  const gancho = {}
+  const envolverSync = (f) => { gancho.sincronizar = f; return () => gancho.sincronizar() }
+  return { d: dispositivoFalso({ servidor, plazoSync: 20, envolverSync }), gancho }
+}
+// La sincronización número `cual` no contesta; `soltar` la hace terminar tarde.
+function sincroColgada(gancho, cual, { hacer = true } = {}) {
+  let n = 0, soltarla = null
+  const original = gancho.sincronizar
+  gancho.sincronizar = () => {
+    if (++n !== cual) return original()
+    return new Promise((r) => { soltarla = async () => { r(hacer ? await original() : true) } })
+  }
+  return { soltar: () => soltarla() }
+}
+
+test('registrar: la primera sincronización colgada vence, no registra ni cuando llega tarde, y la cola queda libre', async () => {
+  const otro = cobroDe({ id: OTRO_ID })
+  const servidor = servidorDeCobros([cobroDe(), otro])
+  const { d, gancho } = conSincro(servidor)
+  const c = sincroColgada(gancho, 1)
+  const primero = d.motor.registrar(cobroDe())
+  const segundo = d.motor.registrar(otro)
+  assert.deepEqual(await conLimite(primero), { resultado: 'sin_conexion', trabado: true })
+  assert.deepEqual(await conLimite(segundo), { resultado: 'registrado', avisado: true, guardado: true })
+  const antes = d.llamadas.length
+  await c.soltar() // termina tarde y con éxito: nadie la usa
+  await tick(); await tick()
+  assert.deepEqual(d.llamadas.slice(antes).filter((x) => x !== 'sincronizar'), [], 'no registra ni avisa por su cuenta')
+  assert.equal(d.registros, 1)
+  assert.ok(!servidor.llamadas.some(([, x]) => x.id === ID), 'del colgado no se pidió nada al servidor')
+  assert.deepEqual(await d.motor.registrar(cobroDe()), { resultado: 'registrado', avisado: true, guardado: true })
+  assert.equal(d.registros, 2)
+  assert.equal(d.cloud.stock.get('p1'), 8)
+})
+
+test('registrar: la subida colgada no avisa "registrado", ni cuando termina tarde; el reintento no duplica', async () => {
+  const servidor = servidorDeCobros([cobroDe()])
+  const { d, gancho } = conSincro(servidor)
+  const c = sincroColgada(gancho, 2)
+  assert.deepEqual(await conLimite(d.motor.registrar(cobroDe())), { resultado: 'registrado', avisado: false, guardado: true, trabado: true })
+  await c.soltar()
+  await tick(); await tick()
+  assert.ok(!d.llamadas.includes('registrado'), 'la respuesta tardía no avisa')
+  assert.equal(servidor.filas.get(ID).registrado_en, null)
+  assert.deepEqual(await d.motor.registrar(cobroDe()), { resultado: 'ya_registrado', avisado: true })
+  assert.equal(d.registros, 1)
+  assert.equal(d.cloud.movements.size, 1)
+  assert.equal(d.cloud.stock.get('p1'), 9)
+})
+
+test('registrar: una sincronización que contesta que sigue trabada falla limpio, sin tocar nada', async () => {
+  const servidor = servidorDeCobros([cobroDe()])
+  const { d, gancho } = conSincro(servidor)
+  gancho.sincronizar = async () => 'trabada'
+  assert.deepEqual(await d.motor.registrar(cobroDe()), { resultado: 'sin_conexion', trabado: true })
+  assert.equal(d.registros, 0)
+  assert.deepEqual(servidor.llamadas, [])
+})
+
+test('registrar: ya cargada mientras se tomaba y la sincronización colgada: no avisa', async () => {
+  const servidor = servidorDeCobros([cobroDe()])
+  const { d, gancho } = conSincro(servidor)
+  const original = servidor.pedir.bind(servidor)
+  servidor.pedir = async (a, x) => {
+    if (a === 'tomar') d.movements.push(...movimientosDeCobro(cobroDe(), '2026-11-28T12:20:00.000Z', 's1'))
+    return original(a, x)
+  }
+  sincroColgada(gancho, 2, { hacer: false })
+  assert.deepEqual(await conLimite(d.motor.registrar(cobroDe())), { resultado: 'ya_registrado', avisado: false, trabado: true })
+  assert.ok(!d.llamadas.includes('registrado'))
 })

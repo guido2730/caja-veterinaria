@@ -23,6 +23,12 @@
   const LISTA_ACTIVA_MS = 3 * 1000
   const LISTA_PENDIENTE_MS = 15 * 1000
   const LISTA_QUIETA_MS = 60 * 1000
+  // Buscar el cobro de una espera sin id baja los propios (pesan): cada 3 s al
+  // principio y después cada vez menos seguido, hasta este máximo.
+  const PROPIOS_RAPIDO_MS = 30 * 1000
+  const PROPIOS_MAXIMO_MS = 30 * 1000
+  // El reloj de la pantalla no es exacto: una vuelta apenas adelantada cuenta.
+  const HOLGURA_VUELTA_MS = 500
   // Antes de esto no se da por perdido un pedido de crear (ni un "preparando").
   const GRACIA_MS = 60 * 1000
   // Alto: que un cobro apartado no vuelva a ser automático por antigüedad.
@@ -135,18 +141,27 @@
     return { cobros: c.propios, desde: Date.parse(c.propios_desde), ahora: c.ahora }
   }
 
+  // Lo que hay que hacer cuando la sincronización no contesta (sync() puede quedar tomada hasta recargar).
+  const RECARGAR = 'si sigue igual, recargá la app (cerrala y volvé a abrirla)'
+
   // Qué decirle a la persona después de registrarCobro. -> { texto, grave }
   function mensajeRegistro(r, cobro) {
     const sinVerificar = !!cobro && cobro.sin_verificar === true && cobro.estado !== 'acreditado'
-    const sinAvisar = r.avisado === false ? ' Falta avisar al servidor: se vuelve a avisar sola. No la cargues de nuevo.' : ''
+    // Sin guardar en el dispositivo no se pide recargar: se perdería la venta.
+    const sinAvisar = r.avisado !== false ? ''
+      : r.trabado && r.guardado !== false ? ` La sincronización con la nube no responde: ${RECARGAR}. No la cargues de nuevo.`
+        : ' Falta avisar al servidor: se vuelve a avisar sola. No la cargues de nuevo.'
     const m = (texto, grave = false) => ({ texto, grave })
+    if (r.resultado === 'sin_conexion' && r.trabado) {
+      return m(`La sincronización con la nube no responde y el registro del cobro no terminó. Se vuelve a intentar; ${RECARGAR}. No cargues esa venta a mano.`, true)
+    }
     switch (r.resultado) {
       case 'registrado':
         if (r.guardado === false) {
           return m('⚠ La venta se registró pero no se pudo guardar en este dispositivo. No cierres la app hasta ver "sincronizado" y no la cargues de nuevo.' + sinAvisar, true)
         }
         return m((sinVerificar ? 'Venta registrada sin verificar.' : '✓ Acreditado. Venta registrada.') + sinAvisar, r.avisado === false)
-      case 'ya_registrado': return m('Esa venta ya estaba registrada: no se volvió a cargar.' + sinAvisar)
+      case 'ya_registrado': return m('Esa venta ya estaba registrada: no se volvió a cargar.' + sinAvisar, !!r.trabado)
       case 'sin_caja': return m('Cobro sin registrar: no hay una caja abierta. Abrí la caja y tocá "Registrar acá".', true)
       case 'sin_permiso': return m('Este dispositivo no puede registrar ese cobro: lo tiene otro dispositivo o ya no se puede registrar. Mirá las ventas antes de cargarlo a mano.', true)
       case 'sin_conexion': return m('Cobro sin registrar: no hay conexión con la nube. Se vuelve a intentar; no lo cargues a mano.', true)
@@ -254,18 +269,24 @@
 
     // --- ventas guardadas ----------------------------------------------------
     const guardadas = () => leer(CLAVES.guardadas, [])
-    function guardarAparte(ticket, total) {
-      escribir(CLAVES.guardadas, guardadas().concat([{ ticket, total, ts: reloj() }]))
+    // `sinCobrar` va solo cuando está probado que no se cobró. Sin la marca
+    // (también en lo guardado por una versión anterior) puede estar cobrada.
+    function guardarAparte(ticket, total, { sinCobrar = false } = {}) {
+      const g = { ticket, total, ts: reloj() }
+      if (sinCobrar === true) g.sinCobrar = true
+      escribir(CLAVES.guardadas, guardadas().concat([g]))
     }
     // La venta vuelve a Vender; si ahí hay otra, queda guardada sin pisarla.
-    function devolverVenta(rec) {
-      if (rec.ticket && !deps.ticket.cargar(rec.ticket)) guardarAparte(rec.ticket, rec.total)
+    function devolverVenta(rec, comoQuedo) {
+      if (rec.ticket && !deps.ticket.cargar(rec.ticket)) guardarAparte(rec.ticket, rec.total, comoQuedo)
     }
-    function devolver(token) {
+    function devolver(token, comoQuedo) {
       const rec = quitarPendiente(token)
-      if (rec) devolverVenta(rec)
+      if (rec) devolverVenta(rec, comoQuedo)
       return !!rec
     }
+    // Estados de un cobro cerrado sin pago.
+    const CERRADOS_SIN_PAGO = ['cancelado', 'vencido', 'fallido']
     function cargarGuardada(i) {
       const g = guardadas()
       if (!g[i] || !deps.ticket.cargar(g[i].ticket)) return false
@@ -446,15 +467,47 @@
       cambiarPendiente(rec.token, { pasoElPlazo: true })
       cambio()
     }
+    // El espaciado de los pedidos automáticos de una espera sin id. Vive en la
+    // página: una espera nueva, o volver a empezar, arranca en 3 s.
+    let ritmo = null // { token, desde, ultimo, cada }
+    function reanudar() { ritmo = null }
+    const ritmoDe = (rec) => {
+      if (!ritmo || ritmo.token !== rec.token) ritmo = { token: rec.token, desde: reloj(), ultimo: null, cada: LISTA_ACTIVA_MS }
+      return ritmo
+    }
+    // Sale un pedido con propios.
+    function anotarPropios(rec) {
+      const r = ritmoDe(rec), ahora = reloj()
+      r.ultimo = ahora
+      // Con los propios llega la lista entera: no se pide otra en la misma vuelta.
+      ultimaLista = ahora
+    }
+    // Si ahora toca un pedido automático con propios; si toca, queda tomado.
+    function tocaPropios(rec) {
+      const r = ritmoDe(rec), ahora = reloj()
+      const pasado = r.ultimo === null ? Infinity : ahora - r.ultimo
+      // Un reloj que va para atrás no puede dejar la búsqueda frenada.
+      if (pasado >= 0 && pasado < r.cada - HOLGURA_VUELTA_MS) return false
+      if (ahora - r.desde >= PROPIOS_RAPIDO_MS) r.cada = Math.min(r.cada * 2, PROPIOS_MAXIMO_MS)
+      anotarPropios(rec)
+      return true
+    }
+    const buscaSuCobro = (rec) => !!rec && !rec.id && rec.fase === 'creando'
+
     // Una consulta nueva (para decidir algo ahora). -> cobros | null
     // `oir` recibe la respuesta entera.
     // Los cobros propios pesan y el sondeo es constante: se piden solo con
-    // `propios` (se va a decidir con ellos) o mientras la espera no tiene id.
-    async function listarAhora(oir, { propios = false } = {}) {
+    // `propios` (se va a decidir con ellos) o mientras la espera no tiene id; en
+    // ese caso las listas automáticas los traen recién cuando les toca.
+    async function listarAhora(oir, { propios = false, automatica = false } = {}) {
       const n = ++pedidoLista
       ultimaLista = reloj()
       const rec = pendiente()
-      const conPropios = propios || (!!rec && !rec.id && rec.fase === 'creando')
+      let conPropios = propios
+      if (buscaSuCobro(rec) && !propios) {
+        conPropios = !automatica || tocaPropios(rec)
+        if (!automatica) anotarPropios(rec)
+      }
       const r = await pedir('listar', conPropios ? { dispositivo: deps.dispositivo() } : {})
       if (oir) oir(r)
       const cobros = r.status === 200 && r.cuerpo && Array.isArray(r.cuerpo.cobros) ? r.cuerpo.cobros : null
@@ -468,9 +521,11 @@
       if (cobros) anotarPlazo(cobros, r.cuerpo.ahora)
       return cobros
     }
-    function refrescar() {
+    // `automatica`: la pide el reloj de la pantalla. Sin eso (al abrir o volver
+    // a la app) se consulta todo en el momento.
+    function refrescar({ automatica = false } = {}) {
       if (!puede()) return Promise.resolve(null)
-      if (!listando) listando = listarAhora().finally(() => { listando = null })
+      if (!listando) listando = listarAhora(null, { automatica }).finally(() => { listando = null })
       return listando
     }
 
@@ -659,7 +714,8 @@
         if (aviso || error) ponerAviso(c, aviso || error, error)
         quitarAbierto(c.id)
         decir(c.id, TEXTOS[c.estado] || TEXTOS.cerrado, !!(aviso || error))
-        devolverVenta(sacada)
+        // Probado solo si el servidor lo confirma sin reparos.
+        devolverVenta(sacada, { sinCobrar: r.status < 300 && !aviso && !error && CERRADOS_SIN_PAGO.includes(c.estado) })
         cambio({ ticket: true })
         return
       }
@@ -748,11 +804,12 @@
       if (!rec) return Promise.resolve()
       if (rec.fase === 'preparando') {
         // La app se cerró antes de pedir el cobro: nunca se pidió.
-        if (!creando && reloj() - rec.ts >= GRACIA_MS && devolver(rec.token)) cambio({ ticket: true })
+        if (!creando && reloj() - rec.ts >= GRACIA_MS && devolver(rec.token, { sinCobrar: true })) cambio({ ticket: true })
         return Promise.resolve()
       }
       if (!deps.online() && rec.falloDesde != null) { olvidarFallas(rec.token); cambio() }
-      if (!puede()) return Promise.resolve()
+      if (!puede()) { reanudar(); return Promise.resolve() }
+      if (!rec.id && !tocaPropios(rec)) return Promise.resolve()
       return enSerie(async () => {
         const r = pendiente()
         if (!r || r.token !== rec.token) return
@@ -962,7 +1019,7 @@
       const { token, datos } = rec
       let previa = null
       const cobros = await listarAhora((r) => { previa = r }, { propios: true })
-      if (!cobros) { devolver(token); return { tipo: 'error', error: TEXTOS.sinLista } }
+      if (!cobros) { devolver(token, { sinCobrar: true }); return { tipo: 'error', error: TEXTOS.sinLista } }
       const frenos = frenosPara(datos, cobros, otraVenta)
       if (frenos.length) {
         const adoptable = recordarIntento(rec, frenos)
@@ -999,10 +1056,12 @@
           devolver(token)
           return { tipo: 'existente', cobro: c, error, adoptable }
         }
-        devolver(token)
+        // Un rechazo que trae un cobro ya registrado o descartado no prueba nada.
+        devolver(token, { sinCobrar: !c || (CERRADOS_SIN_PAGO.includes(c.estado) && !c.registrado_en) })
         return { tipo: 'error', error, codigo }
       }
       cambiarPendiente(token, { falla: true, error: TEXTOS.sePerdio })
+      reanudar() // el espaciado se cuenta desde que se perdió la respuesta
       await recuperar(token)
       const queda = pendiente()
       return { tipo: !queda ? 'resuelto' : queda.id ? 'esperando' : 'buscando' }
@@ -1091,7 +1150,7 @@
       if (!puede() || !(hayLocal() || abiertosLista.length || conectadasAhora().length)) return
       // Con un cobro abierto se mira seguido; con pagados esperando a alguien, más tranquilo.
       const cada = abiertos().length ? LISTA_ACTIVA_MS : listaSinRegistrar().length ? LISTA_PENDIENTE_MS : LISTA_QUIETA_MS
-      if (ultimaLista === null || reloj() - ultimaLista >= cada) await refrescar()
+      if (ultimaLista === null || reloj() - ultimaLista >= cada) await refrescar({ automatica: true })
     }
     // Los avisos de plata se vuelven a verificar cada tanto (listar no los mira).
     async function revisarAvisos() {
@@ -1117,38 +1176,42 @@
       return `⚠ OJO: hay un cobro sin resolver en ${donde}, ya vencido, que no se pudo confirmar. Antes de cerrar, revisá la actividad de Mercado Pago: puede haberse pagado. El cobro sigue a la vista hasta que se resuelva.`
     }
     const dondeEsta = (c) => (c.dispositivo === deps.dispositivo() ? 'este dispositivo' : 'otro dispositivo')
-    // -> { bloqueo: texto | null, avisos: [texto] }
+    // -> { bloqueo: texto | null, avisos: [texto], claves: [texto] }
+    // `claves` identifica cada aviso (por cobro y por gravedad): con eso se sabe
+    // si al confirmar apareció uno que la persona no vio, aunque el texto sea igual.
     async function revisarCierre(sesionId) {
-      const bloqueo = (donde) => ({ bloqueo: describirPendiente(donde), avisos: [] })
-      const salida = []
+      const bloqueo = (donde) => ({ bloqueo: describirPendiente(donde), avisos: [], claves: [] })
+      const salida = [], claves = []
+      const avisar = (clave, texto) => { claves.push(clave); if (!salida.includes(texto)) salida.push(texto) }
       let cobros = null, ahora = null
       if (!puede()) {
         if (pendiente()) return bloqueo('este dispositivo')
-        if (recordadas().length || conectadasAhora().length) salida.push(TEXTOS.cierreSinInternet)
+        if (recordadas().length || conectadasAhora().length) avisar('sin_internet', TEXTOS.cierreSinInternet)
       } else {
         cobros = await listarAhora((r) => { ahora = r.cuerpo && r.cuerpo.ahora })
-        if (!cobros) salida.push(TEXTOS.cierreSinLista)
+        if (!cobros) avisar('sin_lista', TEXTOS.cierreSinLista)
       }
       // La espera propia solo se pasa por alto con esta respuesta, que la muestre fuera de plazo.
       const rec = pendiente()
       if (rec) {
         const c = rec.id && cobros ? cobros.find((x) => x.id === rec.id) || rec.cobro : null
         if (!abierto(c) || !pasoElPlazo(c, ahora)) return bloqueo('este dispositivo')
-        salida.push(avisarPasado('este dispositivo'))
+        avisar('vencido:' + c.id, avisarPasado('este dispositivo'))
       }
       const otros = (cobros || []).filter((c) => abierto(c) && !(rec && rec.id === c.id))
       const vigente = otros.find((c) => !pasoElPlazo(c, ahora))
       if (vigente) return bloqueo(dondeEsta(vigente))
-      salida.push(...new Set(otros.map((c) => avisarPasado(dondeEsta(c)))))
+      for (const c of otros) avisar('vencido:' + c.id, avisarPasado(dondeEsta(c)))
       const pagados = (cobros || listaSinRegistrar()).filter((c) => !abierto(c) && registrableEnServidor(c) && !yaEsta(c.id) && c.sesion_id === sesionId)
       if (pagados.length) {
+        claves.push(...pagados.map((c) => 'pagado:' + c.id))
         salida.push(`Hay ${pagados.length === 1 ? 'un cobro pagado' : pagados.length + ' cobros pagados'} de esta caja sin registrar. Conviene registrarlo antes de cerrar.`)
       }
-      return { bloqueo: null, avisos: salida }
+      return { bloqueo: null, avisos: salida, claves }
     }
 
     return {
-      cargarEstado, estado: () => estado, conectada, opciones, refrescar, tick,
+      cargarEstado, estado: () => estado, conectada, opciones, refrescar, reanudar, tick,
       cobrar, adoptar, pendiente, esperaVisible, puedeApartar, apartar, volver, abandonar,
       puedeQuitar, quitarEspera, puedeQuitarSinVenta, quitarSinVenta, explicacion,
       verificar: () => accionEspera('verificar'),

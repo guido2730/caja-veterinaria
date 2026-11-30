@@ -27,6 +27,9 @@
   const TOLERANCIA_VENCIDO_MS = 2 * MIN
   // Lo que se espera la respuesta de nuestro servidor mientras se registra.
   const PLAZO_SERVIDOR_MS = 30 * 1000
+  // Lo que se espera cada sincronización mientras se registra. La app puede gastar
+  // hasta 30 s esperando una que ya venía en curso; el resto es para la propia.
+  const PLAZO_SYNC_MS = 90 * 1000
   const BLOQUEO = 'caja-mp-registro'
   const ESPERA_BLOQUEO_MS = 2 * MIN
 
@@ -231,7 +234,8 @@
   //      agregar los movimientos y empezar a guardar;
   //   5. sincronizar; 6. avisar 'registrado'.
   // deps:
-  //   sincronizar() -> Promise<boolean>   (true solo si subió y bajó todo)
+  //   sincronizar() -> Promise<boolean | 'trabada'>   (true solo si subió y bajó todo; 'trabada' si
+  //     una anterior no termina)
   //   movimientos() / sesiones()          (los de la app, en memoria)
   //   marca(id) -> Promise<{ ts } | null>  (la marca guardada junto con la venta; ver abajo)
   //   servidor(accion, datos) -> Promise<{ status, cuerpo } | { red }>
@@ -240,6 +244,10 @@
   //     guardado; guarda la marca en la misma transacción que la venta y el stock)
   //   ahora?() -> ISO   reloj?() -> ms   locks? (navigator.locks)   esperaBloqueo? (ms)   vidaMarca? (ms)
   //   plazo? (ms)   lo que se espera cada respuesta del servidor; vencido cuenta como sin respuesta
+  //   plazoSync? (ms)   lo que se espera cada sincronización; vencida cuenta como fallida
+  // Ningún paso de red espera para siempre: la cola y el bloqueo quedan libres. Lo que contesta
+  // después del plazo no lo usa nadie. El resultado trae trabado: true si la sincronización no
+  // respondió (sync() puede seguir tomada hasta recargar).
   // Marca: cada registro guarda "este cobro ya se registró en este dispositivo"
   // en una clave propia que nada más escribe. Las pestañas comparten lo
   // guardado pero no la memoria, y la bajada de una pestaña reescribe las
@@ -299,8 +307,20 @@
     const enCurso = new Map()
     let cola = Promise.resolve()
 
-    async function intentar(fn) {
-      try { return (await fn()) === true } catch (e) { return false }
+    // -> { ok, falla }: ok solo si subió y bajó todo; falla trae trabado si no respondió.
+    async function sincronizar() {
+      let limite = null
+      try {
+        const r = await Promise.race([
+          deps.sincronizar(),
+          new Promise((res) => { limite = setTimeout(() => res('trabada'), deps.plazoSync || PLAZO_SYNC_MS) }),
+        ])
+        return { ok: r === true, falla: r === 'trabada' ? { trabado: true } : {} }
+      } catch (e) {
+        return { ok: false, falla: {} }
+      } finally {
+        if (limite) clearTimeout(limite)
+      }
     }
     // Un pedido que no contesta no puede trabar la cola ni el bloqueo entre
     // pestañas. Si llega tarde nadie lo usa: repetir 'tomar' y 'registrado' desde
@@ -359,7 +379,8 @@
       const id = cobro.id, disp = deps.dispositivo()
       if (typeof disp !== 'string' || !ID_DISPOSITIVO.test(disp)) return { resultado: 'error', error: 'No se reconoce el dispositivo.' }
       // 1
-      if (!(await intentar(deps.sincronizar))) return { resultado: 'sin_conexion' }
+      const antes = await sincronizar()
+      if (!antes.ok) return { resultado: 'sin_conexion', ...antes.falla }
       // 2
       { const f = await frenoPorMarca(id, revisado); if (f) return f }
       if (yaRegistrado(deps.movimientos(), id)) return { resultado: 'ya_registrado', avisado: await avisar(id, disp) }
@@ -376,7 +397,8 @@
       // 4
       const paso = registrarAhora(cobro)
       if (paso.ya) {
-        if (!(await intentar(deps.sincronizar))) return { resultado: 'ya_registrado', avisado: false }
+        const subida = await sincronizar()
+        if (!subida.ok) return { resultado: 'ya_registrado', avisado: false, ...subida.falla }
         return { resultado: 'ya_registrado', avisado: await avisar(id, disp) }
       }
       if (paso.sinCaja) return { resultado: 'sin_caja' }
@@ -384,7 +406,8 @@
       let guardado = true
       try { await paso.guardado } catch (e) { guardado = false }
       // 5
-      if (!(await intentar(deps.sincronizar))) return { resultado: 'registrado', avisado: false, guardado }
+      const subida = await sincronizar()
+      if (!subida.ok) return { resultado: 'registrado', avisado: false, guardado, ...subida.falla }
       // 6
       return { resultado: 'registrado', avisado: await avisar(id, disp), guardado }
     }

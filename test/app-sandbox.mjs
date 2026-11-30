@@ -108,6 +108,9 @@ function consulta(nube, nombre) {
     if (nube.faltan.has(nombre)) return { data: null, error: { code: 'PGRST205', message: 'Could not find the table' } }
     if (!nube.online) return { data: null, error: { message: 'TypeError: Failed to fetch' } }
     const t = tabla()
+    // un pedido que no contesta: `nube.colgar(nombre, op)` devuelve la promesa que lo suelta
+    const espera = nube.colgar && nube.colgar(nombre, q.op)
+    if (espera) await espera
     if (q.op === 'upsert') { for (const f of q.filas) t.set(f.id, structuredClone(f)); return { data: null, error: null } }
     if (q.op === 'delete') { for (const id of q.ids) t.delete(id); return { data: null, error: null } }
     let filas = [...t.values()].sort((a, b) => (a.id < b.id ? -1 : 1))
@@ -191,7 +194,7 @@ export async function abrirApp({
   confirmar = () => true, conSesion = true, locks, online = true, crypto: cripto = globalThis.crypto, sinReglas = false,
   sinIdb = false, sinFlujo = false, buscar = '',
 } = {}) {
-  const escuchas = [], direcciones = []
+  const escuchas = [], escuchasDoc = [], direcciones = []
   const avisos = [], toasts = [], confirms = [], errores = []
   const elementos = new Map()
   const el = (k) => { if (!elementos.has(k)) elementos.set(k, new Elemento()); return elementos.get(k) }
@@ -202,7 +205,8 @@ export async function abrirApp({
       Object.defineProperty(e, 'textContent', { set(v) { toasts.push(v) }, get() { return '' } })
       return e
     },
-    body: new Elemento(), documentElement: { dataset: {}, removeAttribute() {} }, addEventListener() {}, hidden: false,
+    body: new Elemento(), documentElement: { dataset: {}, removeAttribute() {} },
+    addEventListener: (tipo, f) => { escuchasDoc.push([tipo, f]) }, hidden: false,
   }
   const navegador = { onLine: online, locks }
   const supabase = {
@@ -242,7 +246,7 @@ export async function abrirApp({
   }
   await esperar(conSesion && online ? 'syncedOnce && !syncing' : 'true')
   return {
-    ctx, run, esperar, avisos, toasts, confirms, errores, disco, local, nube, cobros, navegador, escuchas, direcciones,
+    ctx, run, esperar, avisos, toasts, confirms, errores, disco, local, nube, cobros, navegador, escuchas, escuchasDoc, direcciones,
     el, html: (selector) => el(selector).innerHTML,
     cerrar() { for (const t of timers) clearTimeout(t) },
   }

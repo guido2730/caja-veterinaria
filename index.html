@@ -582,7 +582,7 @@ async function boot(){
     sb.auth.onAuthStateChange((ev, s) => { user = s ? s.user : null; });
     window.addEventListener('online', async () => { await refreshUser(); if(user){ sync(true); mpArrancar(); } else render(); });
     window.addEventListener('offline', () => { setStatus('off'); mpCambio(); });
-    document.addEventListener('visibilitychange', () => { if(!document.hidden && user && Date.now() - lastPull > 10000){ sync(true); mpArrancar(); } });
+    document.addEventListener('visibilitychange', () => { if(!document.hidden && user){ if(mp) mp.reanudar(); if(Date.now() - lastPull > 10000){ sync(true); mpArrancar(); } } });
   }
   startIdle();
   render();
@@ -833,7 +833,7 @@ function openCaja(){ if(openSession()){ render(); return; } if(sb && user && !sy
 
 let closingId = null;   // caja que se está cerrando: un segundo toque en "Confirmar cierre" no cierra otra
 // Con Mercado Pago de por medio, antes se revisan los cobros pendientes; sin eso, el cierre es el de siempre.
-function cerrarDlg(){ return mpEnCierre() ? mpAbrirCierre() : cerrarDlgYa(); }
+function cerrarDlg(){ mpCierreVisto = new Set(); return mpEnCierre() ? mpAbrirCierre() : cerrarDlgYa(); }
 function cerrarDlgYa(){
   const s = openSession(), r = summary(s);
   closingId = s.id;
@@ -2131,10 +2131,11 @@ const mpDispositivo = () => CobroMP.dispositivo(localStorage, window.crypto);
 const mpFuncion = (nombre, cuerpo) => CobroMP.invocar(sb && sb.functions ? (n, o) => sb.functions.invoke(n, o) : null, nombre, cuerpo);
 const mpCobros = (accion, datos) => mpFuncion('mp-cobros', Object.assign({accion}, datos));
 /* Sincroniza (sube y baja) y espera a que termine. sync() no espera a una sincronización que ya está en curso: acá se espera a que
-   termine y se hace otra completa, así lo bajado es posterior al pedido. true solo si todo salió bien. */
+   termine y se hace otra completa, así lo bajado es posterior al pedido. true solo si todo salió bien; 'trabada' si la que venía
+   en curso no termina (no se abre otra en paralelo). El plazo de la propia lo pone el motor de registro. */
 async function syncEspera(){
   for(let i = 0; syncing && i < 300; i++) await new Promise(r => setTimeout(r, 100));   // hasta 30 s
-  if(syncing) return false;
+  if(syncing) return 'trabada';
   return (await sync(true)) === true;
 }
 /* Marca "este cobro ya se registró en este dispositivo" (clave mp:<id>). Se guarda en la misma transacción que la venta y nada más
@@ -2208,6 +2209,7 @@ let mpArranque = null;
 // Al abrir, ingresar, volver a la app o recuperar internet: estado de las cuentas y cobros sin resolver.
 function mpArrancar(){
   if(!mp || !user || !navigator.onLine) return mpArranque;
+  mp.reanudar();   // se consulta enseguida, aunque la búsqueda de un cobro ya estuviera espaciada
   return mpArranque = (async () => { await mp.cargarEstado(); if(mp.estado()) await mp.refrescar(); await mp.tick(); })().catch(e => console.error(e));
 }
 // Vuelta de la autorización en Mercado Pago (?mp=ok|error).
@@ -2310,9 +2312,21 @@ function mpDlgExistente(r){
       : mpBoton('Registrar acá', `closeModal();mpRegistrarAca('${id}')`)}${mpBoton('Cerrar', 'closeModal()')}</div>`);
 }
 // ajeno: lo creó otro dispositivo, que puede tener al cliente pagando.
+const MP_CANCELAR_AJENO = 'Este cobro es de otro dispositivo: el cliente de ahí puede estar pagando ahora.\n\n¿Cancelarlo igual?';
 function mpCancelarCobro(id, ajeno){
-  if(ajeno && !confirm('Este cobro es de otro dispositivo: el cliente de ahí puede estar pagando ahora.\n\n¿Cancelarlo igual?')) return;
+  if(ajeno && !confirm(MP_CANCELAR_AJENO)) return;
   return mp.cancelarCobro(id);
+}
+// El "Cancelar" de un aviso de plata confirma siempre: es sobre un cobro que no es la venta que se está atendiendo.
+function mpCancelarAviso(id, ajeno){
+  if(!confirm(ajeno ? MP_CANCELAR_AJENO : '¿Cancelar este cobro? Antes fijate que el cliente no lo esté pagando ahora.')) return;
+  return mp.cancelarCobro(id);
+}
+// El "Cancelar cobro" de la espera propia no pregunta; si la espera adoptó un cobro de otro dispositivo, sí.
+function mpCancelarEspera(){
+  const r = mp.pendiente(), c = r && r.cobro;
+  if(c && c.dispositivo !== mpDispositivo() && !confirm(MP_CANCELAR_AJENO)) return;
+  return mp.cancelar();
 }
 // El cobro que ya existe es el de la venta cargada: pasa a ser su espera (y el ticket no queda para cobrarlo otra vez).
 async function mpAdoptar(id){
@@ -2338,7 +2352,7 @@ function mpEsperaBotones({r, estado}){
   const quieto = mp.ocupada(), boton = (texto, accion, off, clase) => `<button class="${clase || 's'}" onclick="${accion}"${off || quieto ? ' disabled' : ''}>${texto}</button>`;
   if(r.fase==='preparando') return '';
   return boton('Verificar', 'mp.verificar()', false, 'b')
-    + (r.id ? boton('Cancelar cobro', 'mp.cancelar()', estado==='cancelando') + boton('Registrar sin verificar', 'mpRegistrarSinVerificar()') : '')
+    + (r.id ? boton('Cancelar cobro', 'mpCancelarEspera()', estado==='cancelando') + boton('Registrar sin verificar', 'mpRegistrarSinVerificar()') : '')
     + (r.sinRastro || r.noEncontrado ? boton('Volver a la venta', 'mpAbandonar()') : '')
     + (mp.puedeQuitar() && !(r.sinRastro || r.noEncontrado) ? boton('Quitar la espera', 'mpQuitarEspera()') : '')
     + (mp.puedeQuitarSinVenta() ? boton('Quitar la espera sin devolver la venta', 'mpQuitarSinVenta()') : '')
@@ -2406,7 +2420,7 @@ function mpBarraHtml(){
   mp.avisos().forEach(a => {
     const id = mpId(a.id), quieto = mp.ocupado(a.id);
     out += caja('⚠ Ojo: revisá este cobro', mpDescripcion(a.cobro) + linea(a.texto, 'out') + linea(a.error),
-      mpBoton('Verificar', `mp.verificarCobro('${id}')`, quieto) + mpBoton('Cancelar', `mp.cancelarCobro('${id}')`, quieto) + mpBoton('Descartar aviso', `mpDescartarAviso('${id}')`, quieto, 'd'), true);
+      mpBoton('Verificar', `mp.verificarCobro('${id}')`, quieto) + mpBoton('Cancelar', `mpCancelarAviso('${id}',${a.cobro.dispositivo!==mpDispositivo()})`, quieto) + mpBoton('Descartar aviso', `mpDescartarAviso('${id}')`, quieto, 'd'), true);
   });
   mp.porRegistrar().forEach(c => {
     const id = mpId(c.id), quieto = mp.ocupado(c.id), u = mp.ultimo(c.id);
@@ -2420,8 +2434,10 @@ function mpBarraHtml(){
       mpBoton('Verificar', `mp.verificarCobro('${id}')`, quieto) + mpBoton('Cancelar cobro', `mpCancelarCobro('${id}',${c.dispositivo!==mpDispositivo()})`, quieto), false, 'status');
   });
   mp.guardadas().forEach((g, i) => {
-    const t = g.ticket || {cart:[]};
-    out += caja('Venta sin cobrar guardada', `<p>${fmt(g.total)}${t.who ? ' · ' + esc(t.who) : ''} · ${esc(t.cart.map(l => l.qty + '× ' + l.name).join(', '))}</p>`,
+    const t = g.ticket || {cart:[]}, probada = g.sinCobrar === true;
+    out += caja(probada ? 'Venta sin cobrar guardada' : 'Venta guardada: puede estar cobrada',
+      `<p>${fmt(g.total)}${t.who ? ' · ' + esc(t.who) : ''} · ${esc(t.cart.map(l => l.qty + '× ' + l.name).join(', '))}</p>`
+      + (probada ? '' : linea('Antes de cargarla o cobrarla, revisá Ventas (Historial) y la actividad de Mercado Pago.')),
       mpBoton('Cargar en Vender', `mpCargarGuardada(${i})`) + mpBoton('Quitar', `mpQuitarGuardada(${i})`, false, 'd'), false, 'status');
   });
   mp.mensajes().forEach(m => { out += caja('', `<p>${esc(m.texto)}</p>`, mpBoton('Cerrar', `mp.cerrarMensaje('${mpId(m.id)}')`), m.grave, 'status'); });
@@ -2455,11 +2471,17 @@ function mpCambio(que){
     }
   }catch(e){ console.error(e); }
 }
+// Sin la marca de probada (incluido lo guardado por una versión anterior) puede estar cobrada.
+const mpDudosa = i => { const g = mp.guardadas()[i]; return !!g && g.sinCobrar !== true; };
 function mpCargarGuardada(i){
+  if(mpDudosa(i) && !confirm('⚠ Esta venta puede estar cobrada.\n\n¿Ya revisaste Ventas (Historial) y la actividad de Mercado Pago, y no se cobró?')) return;
   if(!mp.cargarGuardada(i)){ alert('Primero cobrá o cancelá la venta que está cargada.'); return; }
   view = 'vender'; render();
 }
-function mpQuitarGuardada(i){ if(confirm('¿Quitar esta venta guardada? No está cobrada ni registrada.')) mp.quitarGuardada(i); }
+function mpQuitarGuardada(i){
+  if(confirm(mpDudosa(i) ? '¿Quitar esta venta guardada? Puede estar cobrada: antes revisá Ventas (Historial) y la actividad de Mercado Pago. Quitarla no la registra ni devuelve plata.'
+    : '¿Quitar esta venta guardada? No está cobrada ni registrada.')) mp.quitarGuardada(i);
+}
 function mpDescartarAviso(id){
   if(!confirm('¿Quitar este aviso? El cliente todavía podría pagar ese cobro y desde acá no se va a volver a revisar. Hacelo solo si ya lo revisaste en Mercado Pago.')) return;
   mp.descartarAviso(id);
@@ -2500,9 +2522,11 @@ function mpDescartar(id){
 function mpEnCierre(){ try{ return !!mp && mp.cierreRelevante(); }catch(e){ console.error(e); return false; } }
 async function mpRevisarCierre(sesionId){
   try{ return await mp.revisarCierre(sesionId); }
-  catch(e){ console.error(e); return {bloqueo:null, avisos:[CobroFlujo.TEXTOS.cierreSinLista]}; }
+  catch(e){ console.error(e); return {bloqueo:null, avisos:[CobroFlujo.TEXTOS.cierreSinLista], claves:['sin_lista']}; }
 }
 let mpTurnoCierre = 0, mpConfirmando = false;
+let mpCierreVisto = new Set();   // las claves de los avisos que la persona ya vio y aceptó en este cierre
+const mpPreguntarCierre = (avisos, encabezado) => confirm((encabezado || '') + avisos.join('\n\n') + '\n\n¿Cerrar la caja igual?');
 async function mpAbrirCierre(){
   const s = openSession(), turno = ++mpTurnoCierre; if(!s) return;
   modal('<h2>Cerrar caja</h2><p class="mut" role="status">Revisando cobros pendientes…</p><button class="s" onclick="closeModal()">Cancelar</button>');
@@ -2510,10 +2534,12 @@ async function mpAbrirCierre(){
   if(turno !== mpTurnoCierre || !dlg.open) return;   // se canceló mientras se revisaba
   closeModal();
   if(r.bloqueo){ alert(r.bloqueo); return; }
-  if(r.avisos.length && !confirm(r.avisos.join('\n\n') + '\n\n¿Cerrar la caja igual?')) return;
+  if(r.avisos.length && !mpPreguntarCierre(r.avisos)) return;
+  mpCierreVisto = new Set(r.claves);
   cerrarDlgYa();
 }
-// Mientras se contaba la plata pudo aparecer un cobro pendiente: se mira de nuevo antes de cerrar.
+/* Mientras se contaba la plata pudo aparecer un cobro pendiente o un aviso: se mira de nuevo antes de cerrar. Un aviso que no se
+   había visto (otro cobro, o el mismo en peor estado) vuelve a preguntar; con los mismos, alcanza con esta confirmación. */
 async function mpConfirmarCierre(){
   if(mpConfirmando) return;
   mpConfirmando = true;
@@ -2521,6 +2547,10 @@ async function mpConfirmarCierre(){
     const r = await mpRevisarCierre(closingId);
     if(!dlg.open) return;
     if(r.bloqueo){ alert(r.bloqueo); return; }
+    if(r.claves.some(k => !mpCierreVisto.has(k))){
+      if(!mpPreguntarCierre(r.avisos, '⚠ Hay información nueva desde que abriste el cierre:\n\n')) return;
+      r.claves.forEach(k => mpCierreVisto.add(k));
+    }
     cerrarCajaYa();
   } finally { mpConfirmando = false; }
 }

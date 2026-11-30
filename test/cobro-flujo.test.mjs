@@ -1277,6 +1277,7 @@ async function sinId(extra = {}) {
   await w.f.tick()
   assert.equal(w.pend().id, null)
   assert.equal(w.pend().sinRastro, true)
+  w.ahora += 3000 // la vuelta siguiente, 3 s después
   return w
 }
 const cargarVenta = (w, c = pagado(), ts = w.ahora) =>
@@ -1664,6 +1665,7 @@ test('quitar sin devolver la venta: solo cuando no se puede comprobar', async ()
   await w.f.tick()
   assert.equal(w.f.puedeQuitarSinVenta(), true)
   w.servidor.listar = lista()
+  w.ahora += 3000
   await w.f.tick()
   assert.equal(w.f.puedeQuitarSinVenta(), false, 'volvió a poder comprobarse')
 
@@ -1839,7 +1841,7 @@ test('cierre: un cobro pagado sin registrar de esa caja se avisa antes; el de ot
 
 test('cierre: sin nada pendiente no hay avisos', async () => {
   const w = await paraCerrar()
-  assert.deepEqual(await w.f.revisarCierre('s1'), { bloqueo: null, avisos: [] })
+  assert.deepEqual(await w.f.revisarCierre('s1'), { bloqueo: null, avisos: [], claves: [] })
 })
 
 // ---------------------------------------------------------------------------
@@ -2024,4 +2026,261 @@ test('quitar la espera: sin pagar según el servidor, o sin poder saberlo, la ve
     await sinSolos(w)
     assert.deepEqual(w.f.porRegistrar().map((c) => c.id), [UUID(1)], nombre)
   }
+})
+
+// ---------------------------------------------------------------------------
+// Sin id, los pedidos automáticos con `propios` se espacian
+// ---------------------------------------------------------------------------
+// Una espera sin id recién perdida.
+async function perdida(servidor = {}) {
+  const w = mundo({ servidor: { crear: { red: true }, ...servidor } })
+  await w.f.cargarEstado()
+  assert.equal((await w.cobrar()).tipo, 'buscando')
+  w.llamadas.length = 0
+  return w
+}
+// La app dando una vuelta cada 3 s durante `ms`. -> segundos (desde que empezó) de cada pedido con propios
+async function correrReloj(w, ms, f = w.f) {
+  const desde = w.ahora, horas = []
+  for (let t = 0; t < ms; t += 3000) {
+    w.ahora += 3000
+    const antes = conDispositivo(w).filter(Boolean).length
+    await f.tick()
+    const nuevos = conDispositivo(w).filter(Boolean).length - antes
+    assert.ok(nuevos <= 1, 'nunca dos pedidos con propios en la misma vuelta')
+    if (nuevos) horas.push((w.ahora - desde) / 1000)
+  }
+  return horas
+}
+const huecos = (horas) => horas.slice(1).map((h, i) => h - horas[i])
+
+test('espaciado: sin id, cada 3 s los primeros 30 s y después cada vez menos seguido, hasta 30 s', async () => {
+  const w = await perdida()
+  const horas = await correrReloj(w, 600_000)
+  const h = huecos(horas)
+  assert.equal(horas[0], 3)
+  assert.deepEqual([...new Set(huecos(horas.filter((x) => x <= 30)))], [3], 'al principio cada 3 s')
+  h.forEach((x, i) => assert.ok(i === 0 || x >= h[i - 1], 'nunca vuelve a apurarse sola: ' + h.join()))
+  assert.equal(Math.max(...h), 30)
+  assert.equal(h.at(-1), 30)
+  assert.ok(horas.length <= 35, 'en 10 minutos: ' + horas.length)
+  assert.ok(w.cuantas('listar') <= 35, 'tampoco se piden listas livianas de más: ' + w.cuantas('listar'))
+  assert.equal(w.pend().sinRastro, true)
+})
+
+test('espaciado: lo que pide la persona consulta en el momento', async () => {
+  const w = await perdida()
+  await correrReloj(w, 300_000)
+  w.llamadas.length = 0
+  await w.f.verificar()
+  await w.f.verificar()
+  assert.deepEqual(conDispositivo(w), [DISP, DISP])
+  w.llamadas.length = 0
+  assert.equal(await w.f.abandonar(), true)
+  assert.deepEqual(conDispositivo(w), [DISP])
+})
+
+test('espaciado: al recuperar internet o volver a la app se consulta enseguida y empieza de nuevo', async () => {
+  for (const volver of [
+    async (w) => { w.online = false; await correrReloj(w, 6000); w.online = true },
+    async (w) => { w.sesion = false; await correrReloj(w, 6000); w.sesion = true },
+    async (w) => { w.f.reanudar() },
+  ]) {
+    const w = await perdida()
+    await correrReloj(w, 300_000)
+    await volver(w)
+    w.llamadas.length = 0
+    await w.f.tick()
+    assert.deepEqual(conDispositivo(w), [DISP], 'enseguida, sin esperar')
+    assert.deepEqual((await correrReloj(w, 12_000)), [3, 6, 9, 12])
+  }
+})
+
+test('espaciado: al volver a la app, la lista de arranque ya trae los propios y no se piden dos veces', async () => {
+  const w = await perdida()
+  await correrReloj(w, 300_000)
+  w.llamadas.length = 0
+  w.f.reanudar()
+  await w.f.refrescar()
+  await w.f.tick()
+  assert.deepEqual(conDispositivo(w).filter(Boolean), [DISP])
+})
+
+test('espaciado: una espera nueva empieza en 3 s, aunque la anterior ya estuviera espaciada', async () => {
+  const w = await perdida()
+  await correrReloj(w, 300_000)
+  assert.equal(await w.f.abandonar(), true)
+  assert.equal((await w.cobrar()).tipo, 'buscando')
+  w.llamadas.length = 0
+  assert.deepEqual(await correrReloj(w, 12_000), [3, 6, 9, 12])
+})
+
+test('espaciado: una respuesta de crear que tarda en perderse no gasta el comienzo rápido', async () => {
+  const d = diferido()
+  const w = mundo({ servidor: { crear: () => d.p } })
+  await w.f.cargarEstado()
+  const creando = w.cobrar()
+  while (!w.cuantas('crear')) await vuelta()
+  for (let i = 0; i < 30; i++) { w.ahora += 3000; await w.f.refrescar() }
+  d.soltar({ red: true })
+  await creando
+  w.llamadas.length = 0
+  assert.deepEqual(await correrReloj(w, 12_000), [3, 6, 9, 12])
+})
+
+test('espaciado: apenas la espera tiene id vuelve al ritmo normal y el pago se registra una vez', async () => {
+  const w = await perdida({ verificar: ok(cobro()) })
+  await correrReloj(w, 300_000)
+  w.servidor.listar = lista(cobro())
+  await correrReloj(w, 30_000)
+  assert.equal(w.pend().id, UUID(1), 'la encontró en 30 s como mucho')
+  w.llamadas.length = 0
+  await correrReloj(w, 30_000)
+  assert.equal(w.cuantas('verificar'), 10, 'con id, cada 3 s')
+  w.servidor.verificar = ok(pagado())
+  await correrReloj(w, 6000)
+  resuelta(w)
+})
+
+test('espaciado: entre pedidos con propios, lo de los demás sigue a su ritmo con la lista liviana', async () => {
+  // un cobro abierto de otro dispositivo: la lista se sigue mirando cada 3 s
+  const ajeno = cobro({ id: UUID(7), cuenta: 'a', dispositivo: 'otro' })
+  const w = await perdida({ listar: lista(ajeno) })
+  const horas = await correrReloj(w, 300_000)
+  assert.equal(w.cuantas('listar'), 100, 'una por vuelta')
+  assert.ok(horas.length <= 25, 'con propios: ' + horas.length)
+  // y el cobro de esta espera, visto en una lista liviana, no se registra ni se ofrece por fuera
+  w.servidor.listar = (d) => (d.dispositivo ? lista(ajeno) : lista(ajeno, pagado(), pagado({ id: UUID(8), cuenta: 'a', dispositivo: 'otro', venta: { ...venta(), cliente: 'Otro' } })))
+  await correrReloj(w, 6000)
+  assert.equal(w.registros.length, 0)
+  assert.deepEqual(w.f.porRegistrar().map((c) => c.id), [UUID(8)], 'el de otro dispositivo sí aparece')
+})
+
+test('espaciado: no corta la cuenta de fallas seguidas', async () => {
+  const w = await perdida()
+  w.servidor.listar = NO_INSTALADA
+  await correrReloj(w, 3000)
+  const desde = w.pend().falloDesde
+  await correrReloj(w, 11 * MIN)
+  assert.equal(w.pend().falloDesde, desde)
+  assert.ok(w.pend().ultimoFallo - desde >= 10 * MIN)
+})
+
+// ---------------------------------------------------------------------------
+// Una venta guardada solo dice "sin cobrar" si está probado
+// ---------------------------------------------------------------------------
+const OTRA = () => ({ cart: [{ productId: 'x', name: 'Collar', price: 500, qty: 1 }], pay: [{ method: 'efectivo', amount: 0 }], adj: 0, who: '' })
+const unaGuardada = (w, sinCobrar, nombre) => {
+  assert.equal(w.f.guardadas().length, 1, nombre)
+  assert.deepEqual(w.f.guardadas()[0].ticket, TICKET(), nombre)
+  assert.equal(w.f.guardadas()[0].sinCobrar === true, sinCobrar, nombre)
+  // la marca va en lo guardado: sobrevive a recargar
+  assert.equal(Flujo.crearFlujo(w.deps()).guardadas()[0].sinCobrar === true, sinCobrar, nombre)
+}
+
+test('guardada: cancelado, vencido o fallido confirmado por el servidor, con otra venta cargada, es "sin cobrar"', async () => {
+  for (const estado of ['cancelado', 'vencido', 'fallido']) {
+    const w = await esperando({ servidor: { verificar: ok(cobro({ estado })) } })
+    w.carrito = OTRA()
+    await w.f.verificar()
+    unaGuardada(w, true, estado)
+  }
+})
+
+test('guardada: un cerrado con aviso, con error o con un estado que no se reconoce puede estar cobrado', async () => {
+  const casos = [
+    ['con aviso', ok(cobro({ estado: 'cancelado' }), { aviso: PODRIA })],
+    ['con error', { status: 502, cuerpo: { cobro: cobro({ estado: 'vencido' }), error: 'No se pudo confirmar.' } }],
+    ['sin texto pero con 502', { status: 502, cuerpo: { cobro: cobro({ estado: 'fallido' }) } }],
+    ['estado desconocido', ok(cobro({ estado: 'otro_estado' }))],
+    ['descartado', ok(cobro({ estado: 'descartado' }))],
+  ]
+  for (const [nombre, respuesta] of casos) {
+    const w = await esperando({ servidor: { verificar: respuesta } })
+    w.carrito = OTRA()
+    await w.f.verificar()
+    unaGuardada(w, false, nombre)
+  }
+})
+
+test('guardada: al quitar una espera puede estar cobrada', async () => {
+  const w = await quitable()
+  assert.equal(await w.f.quitarEspera(), true)
+  unaGuardada(w, false, 'quitada')
+})
+
+test('guardada: "Volver a la venta" con otra venta cargada puede estar cobrada (no hubo cancelación confirmada)', async () => {
+  const w = await sinId()
+  w.carrito = OTRA()
+  assert.equal(await w.f.abandonar(), true)
+  unaGuardada(w, false, 'abandonar')
+})
+
+// Mientras se pide el cobro se carga otra venta: la del cobro queda guardada.
+async function cortado(servidor) {
+  let w = null
+  const meter = (r) => () => { w.carrito = OTRA(); return r }
+  w = mundo({ servidor: Object.fromEntries(Object.entries(servidor).map(([k, r]) => [k, meter(r)])) })
+  await w.f.cargarEstado()
+  await w.cobrar()
+  return w
+}
+
+test('guardada: si no se llegó a pedir el cobro, o el servidor lo rechazó sin crear ninguno, es "sin cobrar"', async () => {
+  unaGuardada(await cortado({ listar: { red: true } }), true, 'sin la lista previa')
+  unaGuardada(await cortado({ crear: { status: 400, cuerpo: { error: 'Revisá la venta.' } } }), true, 'rechazo')
+  unaGuardada(await cortado({ crear: { status: 502, cuerpo: { cobro: cobro({ estado: 'fallido' }), error: 'MP lo rechazó.' } } }), true, 'fallido')
+})
+
+test('guardada: frenado por un cobro anterior, o rechazado por uno que existe, puede estar cobrada', async () => {
+  unaGuardada(await cortado({ listar: lista(pagado({ dispositivo: 'otro' })) }), false, 'frenado')
+  unaGuardada(await cortado({ crear: { status: 409, cuerpo: { cobro: cobro({ id: UUID(2) }), error: 'Ya hay uno.' } } }), false, 'abierto')
+  unaGuardada(await cortado({ crear: { status: 409, cuerpo: { cobro: pagado({ id: UUID(2) }), error: 'Ya se pagó.' } } }), false, 'pagado')
+  unaGuardada(await cortado({ crear: { status: 409, cuerpo: { cobro: registradoPorOtro({ id: UUID(2) }), error: 'x' } } }), false, 'registrado')
+})
+
+test('guardada: un "preparando" abandonado nunca se pidió: es "sin cobrar"', async () => {
+  const w = mundo()
+  w.almacen.setItem('caja_mp_pendiente', JSON.stringify({ token: 't', fase: 'preparando', id: null, ticket: TICKET(), total: 2000, ts: w.ahora }))
+  w.carrito = OTRA()
+  w.ahora += 61_000
+  await w.f.tick()
+  unaGuardada(w, true, 'preparando')
+})
+
+// ---------------------------------------------------------------------------
+// Cierre: cada aviso se identifica, para saber si apareció uno nuevo
+// ---------------------------------------------------------------------------
+test('cierre: cada aviso tiene una clave propia (por cobro y por gravedad)', async () => {
+  const w = await paraCerrar({ listar: lista(pagado({ dispositivo: 'otro' })) })
+  assert.deepEqual((await w.f.revisarCierre('s1')).claves, [`pagado:${UUID(1)}`])
+  w.servidor.listar = lista(pagado({ id: UUID(2), dispositivo: 'otro' }), cobro({ dispositivo: 'otro' }))
+  w.ahoraServidor = PASADO
+  assert.deepEqual((await w.f.revisarCierre('s1')).claves.sort(), [`pagado:${UUID(2)}`, `vencido:${UUID(1)}`].sort())
+  w.servidor.listar = { red: true }
+  assert.ok((await w.f.revisarCierre('s1')).claves.includes('sin_lista'))
+  w.online = false
+  assert.ok((await w.f.revisarCierre('s1')).claves.includes('sin_internet'))
+  const e = await esperando({ servidor: { listar: lista(cobro()) } })
+  e.ahoraServidor = PASADO
+  assert.deepEqual((await e.f.revisarCierre('s1')).claves, [`vencido:${UUID(1)}`])
+})
+
+// ---------------------------------------------------------------------------
+// Una sincronización que no responde se dice
+// ---------------------------------------------------------------------------
+test('mensajes: si la sincronización no responde se pide recargar, sin invitar a cargar la venta a mano', () => {
+  for (const r of [{ resultado: 'sin_conexion', trabado: true }, { resultado: 'registrado', avisado: false, guardado: true, trabado: true },
+    { resultado: 'ya_registrado', avisado: false, trabado: true }]) {
+    const m = Flujo.mensajeRegistro(r, pagado())
+    assert.match(m.texto, /sincronización con la nube no responde/i, r.resultado)
+    assert.match(m.texto, /recargá la app/i, r.resultado)
+    assert.match(m.texto, /no (la |lo )?cargues/i, r.resultado)
+    assert.equal(m.grave, true, r.resultado)
+  }
+  // si no se guardó en el dispositivo, recargar perdería la venta: no se pide
+  const sinGuardar = Flujo.mensajeRegistro({ resultado: 'registrado', avisado: false, guardado: false, trabado: true }, pagado())
+  assert.doesNotMatch(sinGuardar.texto, /recargá la app/i)
+  assert.match(sinGuardar.texto, /No cierres la app/)
+  assert.doesNotMatch(Flujo.mensajeRegistro({ resultado: 'sin_conexion' }, pagado()).texto, /recargá/i)
 })
