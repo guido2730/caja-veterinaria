@@ -1,0 +1,1019 @@
+// Las decisiones de las pantallas del cobro (cobro-flujo.js), con un servidor,
+// un almacenamiento y un ticket de mentira. Nada sale a la red.
+// Correr con: node --test test/cobro-flujo.test.mjs
+import { test } from 'node:test'
+import assert from 'node:assert/strict'
+import { readFileSync } from 'node:fs'
+import { createRequire } from 'node:module'
+
+const require = createRequire(import.meta.url)
+const Reglas = require('../cobro-mp.js')
+const Flujo = require('../cobro-flujo.js')
+
+const UUID = (n) => `0f8b3c2e-5d4a-4b6c-9e1f-${String(n).padStart(12, '0')}`
+const DISP = 'disp-mostrador'
+const VIVA = 'Mercado Pago todavía permite pagar este cobro aunque acá figure cerrado. Cancelalo o revisalo en Mercado Pago antes de cobrar de otra forma.'
+const PODRIA = 'El cliente todavía podría pagar ese cobro. Revisalo en Mercado Pago antes de cobrar de otra forma.'
+const NO_ENCONTRADO = 'No encontramos ese cobro en Mercado Pago. Revisá la actividad de Mercado Pago antes de cobrar de otra forma.'
+
+const venta = () => ({
+  items: [{ productId: 'uni', name: 'Pipeta', precio: 1000, cantidad: 2 }],
+  ajuste: 0, cliente: 'Luna', pagos: [{ metodo: 'qr', monto: 2000, auto: true, cuenta: 'b' }],
+})
+const datos = () => ({ cuenta: 'b', via: 'qr', ...venta(), sesion_id: 's1', dispositivo: DISP })
+const cobro = (resto = {}) => ({
+  id: UUID(1), cuenta: 'b', via: 'qr', monto: 2000, estado: 'pendiente', qr_data: null, venta: venta(), sesion_id: 's1',
+  dispositivo: DISP, registra: null, registrado_en: null, sin_verificar: false, tardio: false,
+  acreditado_en: null, expira_en: '2026-11-28T12:10:00.000Z', ...resto,
+})
+const pagado = (resto = {}) => cobro({ estado: 'acreditado', acreditado_en: '2026-11-28T12:05:00.000Z', ...resto })
+const ok = (c, extra = {}) => ({ status: 200, cuerpo: { cobro: c, ...extra } })
+const lista = (...cobros) => ({ status: 200, cuerpo: { cobros } })
+const creado = (c, extra = {}) => ({ status: 201, cuerpo: { cobro: c, ...extra } })
+const TICKET = () => ({ cart: [{ productId: 'uni', name: 'Pipeta', price: 1000, qty: 2 }], pay: [{ method: 'qr', amount: 0, account: 'b' }], adj: 0, who: 'Luna' })
+const CUENTAS = {
+  a: { conectada: false, reconectar: false, pos: null, terminalId: null },
+  b: { conectada: true, reconectar: false, pos: { nombre: 'Mostrador', qrImagen: 'https://img.test/qr.png' }, terminalId: 'T1' },
+}
+
+// Un mundo de mentira: `servidor[accion]` es una respuesta, una lista de
+// respuestas (se consumen; la última se repite) o una función.
+function mundo({ servidor = {}, registrar, almacen, sesiones, movimientos = [] } = {}) {
+  const m = new Map()
+  const w = {
+    servidor: { listar: lista(), ...servidor }, llamadas: [], registros: [], verificadas: [], cambios: 0,
+    online: true, sesion: true, ahora: 1_000_000, movimientos,
+    sesiones: sesiones || [{ id: 's1', openedAt: 'x' }],
+    carrito: null, config: { status: 200, cuerpo: { cuentas: CUENTAS } },
+    almacen: almacen || { m, getItem: (k) => (m.has(k) ? m.get(k) : null), setItem: (k, v) => m.set(k, String(v)), removeItem: (k) => m.delete(k) },
+    resultado: registrar || (() => ({ resultado: 'registrado', avisado: true, guardado: true })),
+  }
+  w.deps = () => ({
+    reglas: Reglas,
+    async servidor(accion, d) {
+      w.llamadas.push({ accion, ...structuredClone(d) })
+      let r = w.servidor[accion]
+      if (typeof r === 'function') r = await r(d)
+      else if (Array.isArray(r)) r = r.length > 1 ? r.shift() : r[0]
+      return structuredClone(r || { red: true })
+    },
+    config: async () => structuredClone(w.config),
+    async registrar(c, op) {
+      w.registros.push({ id: c.id, op: op || {}, cobro: structuredClone(c) })
+      const r = await w.resultado(c, op || {})
+      if (r.resultado === 'registrado') w.movimientos.push({ id: `mp-${c.id}-0`, saleId: `mp-${c.id}`, mpCobro: c.id, verified: !c.sin_verificar })
+      return r
+    },
+    movimientos: () => w.movimientos,
+    sesiones: () => w.sesiones,
+    dispositivo: () => DISP,
+    almacen: w.almacen,
+    online: () => w.online,
+    conSesion: () => w.sesion,
+    reloj: () => w.ahora,
+    ticket: {
+      vaciar() { w.carrito = null },
+      cargar(t) { if (w.carrito) return false; w.carrito = structuredClone(t); return true },
+      igual: (t) => JSON.stringify(w.carrito) === JSON.stringify(t),
+    },
+    marcarVerificada: (id, fecha) => { w.verificadas.push([id, fecha]); w.movimientos.forEach((x) => { if (x.mpCobro === id) x.verified = true }); return true },
+    cambio: () => { w.cambios++ },
+  })
+  w.f = Flujo.crearFlujo(w.deps())
+  w.acciones = () => w.llamadas.map((l) => l.accion)
+  w.cuantas = (a) => w.llamadas.filter((l) => l.accion === a).length
+  w.cobrar = (extra = {}) => { w.carrito = TICKET(); return w.f.cobrar({ datos: datos(), total: 2000, monto: 2000, ticket: TICKET(), ...extra }) }
+  w.pend = () => JSON.parse(w.almacen.getItem('caja_mp_pendiente') || 'null')
+  return w
+}
+// Una espera ya creada.
+async function esperando(opciones = {}) {
+  const w = mundo({ ...opciones, servidor: { crear: creado(cobro()), ...(opciones.servidor || {}) } })
+  await w.f.cargarEstado()
+  assert.equal((await w.cobrar()).tipo, 'esperando')
+  w.llamadas.length = 0
+  return w
+}
+const diferido = () => { let soltar; const p = new Promise((r) => { soltar = r }); return { p, soltar } }
+const vuelta = () => new Promise((r) => setImmediate(r))
+
+// ---------------------------------------------------------------------------
+// Estado de las cuentas y cuándo se ofrece el cobro automático
+// ---------------------------------------------------------------------------
+test('opciones: qr con caja QR, tarjeta con posnet; la primera parte siempre y las demás con importe', async () => {
+  const w = mundo()
+  const pagos = [{ method: 'qr', amount: 0, account: 'b' }, { method: 'tarjeta', amount: 500, account: 'b' }, { method: 'tarjeta', amount: 0, account: 'b' }, { method: 'qr', amount: 10, account: 'a' }, { method: 'efectivo', amount: 5 }]
+  assert.deepEqual(w.f.opciones(pagos, 'a'), [], 'sin estado no se ofrece nada')
+  await w.f.cargarEstado()
+  assert.deepEqual(w.f.opciones(pagos, 'a'), [{ i: 0, via: 'qr', cuenta: 'b' }, { i: 1, via: 'point', cuenta: 'b' }])
+  assert.deepEqual(w.f.opciones([{ method: 'qr', amount: 0, account: '' }], 'b'), [{ i: 0, via: 'qr', cuenta: 'b' }], 'sin cuenta vale la que se propone')
+  assert.deepEqual(w.f.opciones([{ method: 'transferencia', amount: 0, account: 'b' }], 'a'), [])
+  w.online = false
+  assert.deepEqual(w.f.opciones(pagos, 'a'), [], 'sin internet no')
+})
+
+test('opciones: cuenta sin caja, sin posnet o que pide reconectar funciona como hoy', async () => {
+  const w = mundo()
+  w.config = { status: 200, cuerpo: { cuentas: { b: { conectada: true, reconectar: false, pos: null, terminalId: null }, c: { ...CUENTAS.b, reconectar: true } } } }
+  await w.f.cargarEstado()
+  for (const account of ['b', 'c']) {
+    assert.deepEqual(w.f.opciones([{ method: 'qr', amount: 0, account }, { method: 'tarjeta', amount: 5, account }], 'a'), [])
+  }
+})
+
+test('estado: si mp-config falla no hay controles ni opciones y no se consulta ningún cobro', async () => {
+  for (const respuesta of [{ status: 404, cuerpo: { message: 'Requested function was not found' } }, { red: true }, { status: 500, cuerpo: null }, { status: 200, cuerpo: {} }]) {
+    const w = mundo()
+    w.config = respuesta
+    assert.equal(await w.f.cargarEstado(), false)
+    assert.equal(w.f.estado(), null)
+    await w.f.tick()
+    assert.deepEqual(w.llamadas, [])
+    assert.equal(w.f.cierreRelevante(), false)
+  }
+})
+
+test('estado: recuerda las cuentas conectadas aunque después no haya internet', async () => {
+  const w = mundo()
+  await w.f.cargarEstado()
+  w.config = { red: true }
+  await w.f.cargarEstado()
+  assert.equal(w.f.conectada('b'), true)
+  assert.equal(w.f.conectada('a'), false)
+  assert.equal(w.f.cierreRelevante(), true)
+})
+
+test('sin cuentas conectadas: una sola lista al refrescar, nada visible y el cierre como hoy', async () => {
+  const w = mundo()
+  w.config = { status: 200, cuerpo: { cuentas: { a: CUENTAS.a } } }
+  await w.f.cargarEstado()
+  await w.f.tick()
+  await w.f.tick()
+  assert.deepEqual(w.acciones(), [])
+  assert.equal(w.f.cierreRelevante(), false)
+  assert.equal(w.f.hayAlgo(), false)
+})
+
+// ---------------------------------------------------------------------------
+// Crear
+// ---------------------------------------------------------------------------
+test('cobrar: guarda la espera antes de pedir, vacía el ticket y crea un solo cobro aunque se toque dos veces', async () => {
+  const d = diferido()
+  const w = mundo({ servidor: { crear: () => d.p } })
+  const una = w.cobrar()
+  const otra = w.f.cobrar({ datos: datos(), total: 2000, monto: 2000, ticket: TICKET() })
+  assert.equal((await otra).tipo, 'ocupado')
+  while (!w.cuantas('crear')) await vuelta()
+  assert.equal(w.carrito, null)
+  assert.equal(w.pend().fase, 'creando')
+  assert.deepEqual(w.pend().ticket, TICKET())
+  assert.deepEqual(w.acciones(), ['listar', 'crear'])
+  await w.f.tick()
+  assert.equal(w.cuantas('listar'), 1, 'mientras se crea no se busca el cobro')
+  d.soltar(creado(cobro()))
+  assert.equal((await una).tipo, 'esperando')
+  assert.equal(w.pend().id, UUID(1))
+})
+
+test('cobrar: sin poder guardar la espera en el dispositivo no se crea nada', async () => {
+  const w = mundo({ almacen: { getItem: () => null, setItem() { throw new Error('lleno') }, removeItem() {} } })
+  const r = await w.cobrar()
+  assert.equal(r.tipo, 'error')
+  assert.deepEqual(w.llamadas, [])
+  assert.deepEqual(w.carrito, TICKET())
+})
+
+test('cobrar: si no se pueden consultar los cobros anteriores no se crea y la venta queda cargada', async () => {
+  const w = mundo({ servidor: { listar: { red: true } } })
+  assert.equal((await w.cobrar()).tipo, 'error')
+  assert.equal(w.cuantas('crear'), 0)
+  assert.deepEqual(w.carrito, TICKET())
+  assert.equal(w.pend(), null)
+})
+
+test('cobrar: un cobro pagado sin registrar de la misma cuenta y vía frena hasta confirmar que es otra venta', async () => {
+  const viejo = pagado({ id: UUID(9), dispositivo: 'otro', venta: { ...venta(), cliente: 'Otro' } })
+  const w = mundo({ servidor: { listar: lista(viejo), crear: creado(cobro()) } })
+  const r = await w.cobrar()
+  assert.equal(r.tipo, 'frenado')
+  assert.deepEqual(r.cobros.map((c) => c.id), [UUID(9)])
+  assert.equal(w.cuantas('crear'), 0)
+  assert.deepEqual(w.carrito, TICKET())
+  assert.equal(r.adoptable, null)
+  assert.equal((await w.cobrar({ otraVenta: [UUID(9)] })).tipo, 'esperando')
+  assert.equal(w.cuantas('crear'), 1)
+})
+
+test('cobrar: no frena otra cuenta, otra vía ni uno ya registrado en este dispositivo', async () => {
+  const w = mundo({
+    servidor: { listar: lista(pagado({ id: UUID(7), cuenta: 'a' }), pagado({ id: UUID(8), via: 'point' }), pagado({ id: UUID(9) })), crear: creado(cobro()) },
+    movimientos: [{ id: `mp-${UUID(9)}-0`, saleId: `mp-${UUID(9)}`, mpCobro: UUID(9) }],
+  })
+  assert.equal((await w.cobrar()).tipo, 'esperando')
+})
+
+test('cobrar: un aviso de plata de la misma cuenta y vía también frena', async () => {
+  const w = await esperando({ servidor: { cancelar: ok(cobro({ estado: 'cancelado' }), { aviso: VIVA }) } })
+  await w.f.cancelar()
+  w.carrito = null
+  const r = await w.cobrar()
+  assert.equal(r.tipo, 'frenado')
+  assert.equal(r.cobros[0].id, UUID(1))
+})
+
+test('cobrar: 201 con aviso en creando deja la espera con Verificar', async () => {
+  const w = mundo({ servidor: { crear: creado(cobro({ estado: 'creando' }), { aviso: 'Mercado Pago todavía no confirmó el cobro.' }) } })
+  assert.equal((await w.cobrar()).tipo, 'esperando')
+  assert.equal(w.pend().aviso, 'Mercado Pago todavía no confirmó el cobro.')
+  assert.equal(w.pend().cobro.estado, 'creando')
+  assert.deepEqual(w.f.avisos(), [])
+})
+
+test('cobrar: un rechazo deja la venta cargada y muestra el error tal como viene', async () => {
+  const casos = [
+    { status: 400, cuerpo: { cobro: null, error: 'Revisá los precios.' } },
+    { status: 401, cuerpo: { error: 'Ingresá de nuevo.' } },
+    { status: 404, cuerpo: { message: 'Requested function was not found' } },
+    { status: 409, cuerpo: { cobro: null, error: 'El permiso venció.', codigo: 'reconectar' } },
+    { status: 503, cuerpo: { cobro: null, error: 'Probá en un rato.', codigo: 'transitorio' } },
+    { status: 502, cuerpo: { cobro: cobro({ estado: 'fallido' }), error: 'Mercado Pago rechazó el cobro.' } },
+    { status: 409, cuerpo: { cobro: cobro({ estado: 'fallido' }), error: 'El permiso venció.', codigo: 'reconectar' } },
+  ]
+  for (const caso of casos) {
+    const w = mundo({ servidor: { crear: caso } })
+    const r = await w.cobrar()
+    assert.equal(r.tipo, 'error', JSON.stringify(caso))
+    if (caso.cuerpo.error) assert.equal(r.error, caso.cuerpo.error)
+    assert.deepEqual(w.carrito, TICKET())
+    assert.equal(w.pend(), null)
+  }
+})
+
+test('cobrar: 409 con un cobro de otra venta lo muestra, deja la venta cargada y no se puede adoptar', async () => {
+  const ajeno = cobro({ id: UUID(5), dispositivo: 'otro' })
+  const w = mundo({ servidor: { crear: { status: 409, cuerpo: { cobro: ajeno, error: 'Ya hay un cobro pendiente.' } } } })
+  const r = await w.cobrar()
+  assert.equal(r.tipo, 'existente')
+  assert.equal(r.cobro.id, UUID(5))
+  assert.equal(r.adoptable, null)
+  assert.deepEqual(w.carrito, TICKET())
+  assert.deepEqual(w.f.abiertos().map((c) => c.id), [UUID(5)])
+  assert.equal(w.f.adoptar(UUID(5)), false)
+})
+
+test('cobrar: 409 con un cobro pagado de otra venta queda en "por registrar"', async () => {
+  const ajeno = pagado({ id: UUID(5), dispositivo: 'otro' })
+  const w = mundo({ servidor: { crear: { status: 409, cuerpo: { cobro: ajeno, error: 'El cobro anterior se pagó.' } } } })
+  const r = await w.cobrar()
+  assert.equal(r.tipo, 'existente')
+  assert.deepEqual(w.f.porRegistrar().map((c) => c.id), [UUID(5)])
+  assert.equal(w.registros.length, 0)
+})
+
+test('cobrar: 409 con el cobro de esta misma venta se puede adoptar (y vacía el ticket)', async () => {
+  const w = mundo({ servidor: { crear: { status: 409, cuerpo: { cobro: cobro({ id: UUID(5) }), error: 'Ya hay uno.' } } } })
+  const r = await w.cobrar()
+  assert.equal(r.adoptable, UUID(5))
+  assert.equal(w.f.adoptar(UUID(5)), true)
+  assert.equal(w.carrito, null)
+  assert.equal(w.pend().id, UUID(5))
+  assert.deepEqual(w.pend().ticket, TICKET())
+})
+
+test('adoptar: si el ticket cambió no se adopta (no se pisa lo cargado)', async () => {
+  const w = mundo({ servidor: { crear: { status: 409, cuerpo: { cobro: cobro(), error: 'Ya hay uno.' } } } })
+  await w.cobrar()
+  w.carrito.cart[0].qty = 9
+  assert.equal(w.f.adoptar(UUID(1)), false)
+  assert.equal(w.carrito.cart[0].qty, 9)
+})
+
+for (const [nombre, perdida] of [['sin red', { red: true }], ['500', { status: 500, cuerpo: null }], ['504 sin cuerpo', { status: 504, cuerpo: null }], ['200 sin cobro', { status: 200, cuerpo: null }]]) {
+  test(`se pierde la respuesta de crear (${nombre}): no vuelve a crear y recupera el cobro por dispositivo y datos`, async () => {
+    const distinto = cobro({ id: UUID(2), venta: { ...venta(), cliente: 'Otra' } })
+    const deOtro = cobro({ id: UUID(3), dispositivo: 'otro' })
+    const w = mundo({ servidor: { crear: perdida, listar: [lista(), lista(distinto, deOtro)] } })
+    assert.equal((await w.cobrar()).tipo, 'buscando')
+    assert.equal(w.pend().id, null)
+    assert.equal(w.carrito, null)
+    w.servidor.listar = lista(distinto, deOtro, cobro())
+    w.servidor.verificar = ok(cobro())
+    await w.f.tick()
+    assert.equal(w.pend().id, UUID(1))
+    assert.equal(w.pend().fase, 'esperando')
+    assert.equal(w.cuantas('crear'), 1)
+  })
+}
+
+test('recuperar: no toma un cobro que ya existía antes de crear', async () => {
+  const anterior = pagado({ id: UUID(4) })
+  const w = mundo({ servidor: { listar: lista(anterior), crear: { red: true } } })
+  await w.cobrar({ otraVenta: [UUID(4)] })
+  await w.f.tick()
+  assert.equal(w.pend().id, null)
+})
+
+test('recuperar: si el cobro encontrado ya está pagado, se registra', async () => {
+  const w = mundo({ servidor: { crear: { red: true }, listar: [lista(), lista(pagado())] } })
+  await w.cobrar()
+  assert.equal(w.registros.length, 1)
+  assert.equal(w.pend(), null)
+})
+
+test('recuperar: sin rastro, "Volver a la venta" recién después de un minuto; el cobro que aparezca después no se registra solo', async () => {
+  const w = mundo({ servidor: { crear: { red: true } } })
+  await w.cobrar()
+  assert.equal(w.f.abandonar(), false)
+  w.ahora += 61_000
+  await w.f.tick()
+  assert.equal(w.pend().sinRastro, true)
+  assert.equal(w.f.abandonar(), true)
+  assert.deepEqual(w.carrito, TICKET())
+  w.servidor.listar = lista(pagado())
+  await w.f.refrescar()
+  await w.f.tick()
+  assert.equal(w.registros.length, 0)
+  assert.deepEqual(w.f.porRegistrar().map((c) => c.id), [UUID(1)])
+})
+
+test('después de "Volver a la venta", un cobro nuevo de la misma venta se registra solo como siempre', async () => {
+  const w = mundo({ servidor: { crear: [{ red: true }, creado(cobro({ id: UUID(2) }))] } })
+  await w.cobrar()
+  w.ahora += 61_000
+  await w.f.tick()
+  assert.equal(w.f.abandonar(), true)
+  w.carrito = null
+  assert.equal((await w.cobrar()).tipo, 'esperando')
+  w.servidor.verificar = ok(pagado({ id: UUID(2) }))
+  await w.f.verificar()
+  assert.deepEqual(w.registros.map((r) => r.id), [UUID(2)])
+})
+
+test('si ya hay otro pedido de ese cobro, no queda el cartel de "Registrando…"', async () => {
+  const d = diferido()
+  const ajeno = cobro({ id: UUID(1) })
+  const w = mundo({ servidor: { crear: { status: 409, cuerpo: { cobro: ajeno, error: 'Ya hay uno.' } } } })
+  await w.cobrar()
+  w.servidor.verificar = () => d.p
+  const suelta = w.f.verificarCobro(UUID(1))
+  await vuelta()
+  assert.equal(w.f.adoptar(UUID(1)), true)
+  w.servidor.verificar = ok(pagado())
+  await w.f.verificar()
+  assert.deepEqual(w.f.mensajes().filter((m) => /Registrando/.test(m.texto)), [])
+  d.soltar({ red: true })
+  await suelta
+  await w.f.tick()
+  assert.equal(w.registros.length, 1, 'se registra en la vuelta siguiente')
+})
+
+test('recuperar: si listar no responde no se ofrece volver a la venta', async () => {
+  const w = mundo({ servidor: { crear: { red: true }, listar: [lista(), { red: true }] } })
+  await w.cobrar()
+  w.ahora += 120_000
+  await w.f.tick()
+  assert.notEqual(w.pend().sinRastro, true)
+  assert.equal(w.f.abandonar(), false)
+})
+
+// ---------------------------------------------------------------------------
+// La espera
+// ---------------------------------------------------------------------------
+test('la espera sobrevive a recargar: otro flujo con lo guardado sigue consultando', async () => {
+  const w = await esperando({ servidor: { verificar: ok(pagado()) } })
+  const f2 = Flujo.crearFlujo(w.deps())
+  assert.equal(f2.pendiente().id, UUID(1))
+  await f2.tick()
+  assert.equal(w.registros.length, 1)
+  assert.equal(f2.pendiente(), null)
+})
+
+test('consulta: sin pedidos superpuestos y nada más después de resuelto', async () => {
+  const d = diferido()
+  const w = await esperando()
+  w.servidor.verificar = () => d.p
+  const t1 = w.f.tick()
+  await vuelta()
+  await w.f.tick()
+  await w.f.tick()
+  assert.equal(w.cuantas('verificar'), 1)
+  d.soltar(ok(pagado()))
+  await t1
+  await w.f.tick()
+  await w.f.tick()
+  assert.equal(w.cuantas('verificar'), 1)
+  assert.equal(w.registros.length, 1)
+})
+
+test('consulta: sin internet o sin sesión no se pide nada y la espera queda', async () => {
+  const w = await esperando()
+  w.online = false
+  await w.f.tick()
+  w.online = true
+  w.sesion = false
+  await w.f.tick()
+  assert.deepEqual(w.llamadas, [])
+  assert.ok(w.pend())
+})
+
+test('en creando el sondeo solo lee (listar); "Verificar" sí llama a verificar', async () => {
+  const c = cobro({ estado: 'creando' })
+  const w = mundo({ servidor: { crear: creado(c, { aviso: 'sin confirmar' }), verificar: ok(cobro()) } })
+  await w.f.cargarEstado()
+  await w.cobrar()
+  w.llamadas.length = 0
+  w.servidor.listar = lista(c)
+  await w.f.tick()
+  assert.equal(w.cuantas('verificar'), 0)
+  await w.f.verificar()
+  assert.equal(w.cuantas('verificar'), 1)
+  assert.equal(w.pend().cobro.estado, 'pendiente')
+})
+
+test('acreditado: registra una vez, avisa y no deja la venta cargada', async () => {
+  const w = await esperando({ servidor: { verificar: ok(pagado()) } })
+  await w.f.tick()
+  assert.equal(w.registros.length, 1)
+  assert.deepEqual(w.registros[0].op, {})
+  assert.equal(w.pend(), null)
+  assert.equal(w.carrito, null)
+  assert.match(w.f.mensajes()[0].texto, /✓ Acreditado\. Venta registrada\./)
+})
+
+for (const estado of ['cancelado', 'vencido', 'fallido']) {
+  test(`${estado}: la venta vuelve a quedar cargada y no se registra`, async () => {
+    const w = await esperando({ servidor: { verificar: ok(cobro({ estado })) } })
+    await w.f.tick()
+    assert.deepEqual(w.carrito, TICKET())
+    assert.equal(w.pend(), null)
+    assert.equal(w.registros.length, 0)
+    assert.deepEqual(w.f.avisos(), [])
+  })
+}
+
+test('si hay otra venta cargada no se pisa: la del cobro queda guardada aparte', async () => {
+  const w = await esperando({ servidor: { verificar: [{ red: true }, ok(cobro({ estado: 'vencido' }))] } })
+  await w.f.tick()
+  assert.equal(w.f.apartar(), true)
+  w.carrito = { cart: [{ name: 'otra' }] }
+  w.ahora += 10_000
+  await w.f.tick()
+  assert.deepEqual(w.carrito, { cart: [{ name: 'otra' }] })
+  assert.equal(w.f.guardadas().length, 1)
+  assert.deepEqual(w.f.guardadas()[0].ticket, TICKET())
+  assert.equal(w.f.cargarGuardada(0), false)
+  w.carrito = null
+  assert.equal(w.f.cargarGuardada(0), true)
+  assert.deepEqual(w.carrito, TICKET())
+  assert.deepEqual(w.f.guardadas(), [])
+})
+
+test('apartar la espera solo cuando no se puede consultar', async () => {
+  const w = await esperando({ servidor: { verificar: ok(cobro()) } })
+  await w.f.tick()
+  assert.equal(w.f.apartar(), false)
+  w.online = false
+  assert.equal(w.f.apartar(), true)
+  assert.equal(w.f.esperaVisible(), false)
+  w.f.volver()
+  assert.equal(w.f.esperaVisible(), true)
+})
+
+test('con un cobro apartado no se ofrece otro cobro automático', async () => {
+  const w = await esperando()
+  w.online = false
+  w.f.apartar()
+  w.online = true
+  assert.deepEqual(w.f.opciones(TICKET().pay, 'b'), [])
+  assert.equal((await w.cobrar()).tipo, 'ocupado')
+  assert.equal(w.cuantas('crear'), 0)
+})
+
+test('errores de la consulta: se muestran tal como vienen y se sigue esperando', async () => {
+  const casos = [
+    { status: 409, cuerpo: { cobro: cobro(), error: 'La order de Mercado Pago no coincide con este cobro. Revisalo en Mercado Pago.' } },
+    { status: 409, cuerpo: { cobro: cobro(), error: 'El permiso de Mercado Pago venció o se quitó. Volvé a conectar la cuenta.', codigo: 'reconectar' } },
+    { status: 502, cuerpo: { cobro: cobro(), error: 'Mercado Pago no respondió.' } },
+  ]
+  for (const caso of casos) {
+    const w = await esperando({ servidor: { verificar: caso } })
+    await w.f.tick()
+    assert.equal(w.pend().error, caso.cuerpo.error)
+    assert.equal(w.carrito, null)
+    assert.equal(w.registros.length, 0)
+  }
+})
+
+test('el servidor ya no conoce el cobro: se puede quitar la espera', async () => {
+  const w = await esperando({ servidor: { verificar: { status: 404, cuerpo: { cobro: null, error: 'No se encontró ese cobro.' } } } })
+  await w.f.tick()
+  assert.ok(w.pend())
+  assert.equal(w.f.abandonar(), true)
+  assert.deepEqual(w.carrito, TICKET())
+})
+
+test('funciones no instaladas (404 sin cobro): la espera sigue y no se ofrece quitarla, sí apartarla', async () => {
+  const w = await esperando({ servidor: { verificar: { status: 404, cuerpo: { message: 'Requested function was not found' } } } })
+  await w.f.tick()
+  assert.equal(w.f.abandonar(), false)
+  assert.equal(w.f.apartar(), true)
+})
+
+test('cancelar: confirmado vuelve la venta; ya pagado la registra; negado sigue esperando', async () => {
+  const si = await esperando({ servidor: { cancelar: ok(cobro({ estado: 'cancelado' })) } })
+  await si.f.cancelar()
+  assert.deepEqual(si.carrito, TICKET())
+
+  const paga = await esperando({ servidor: { cancelar: ok(pagado()) } })
+  await paga.f.cancelar()
+  assert.equal(paga.registros.length, 1)
+  assert.equal(paga.carrito, null)
+
+  const no = await esperando({ servidor: { cancelar: { status: 409, cuerpo: { cobro: cobro(), error: 'Mercado Pago no permitió cancelar el cobro.' } } } })
+  await no.f.cancelar()
+  assert.equal(no.pend().error, 'Mercado Pago no permitió cancelar el cobro.')
+  assert.equal(no.carrito, null)
+
+  const posnet = await esperando({ servidor: { cancelar: ok(cobro({ estado: 'cancelando' })) } })
+  await posnet.f.cancelar()
+  assert.equal(posnet.pend().cobro.estado, 'cancelando')
+})
+
+test('cancelar mientras hay una consulta en vuelo: espera su turno y no actúa sobre algo ya resuelto', async () => {
+  const d = diferido()
+  const w = await esperando({ servidor: { cancelar: ok(cobro({ estado: 'cancelado' })) } })
+  w.servidor.verificar = () => d.p
+  const t = w.f.tick()
+  await vuelta()
+  const c = w.f.cancelar()
+  assert.equal(w.f.ocupada(), true)
+  assert.equal(w.cuantas('cancelar'), 0)
+  d.soltar(ok(pagado()))
+  await Promise.all([t, c])
+  assert.equal(w.cuantas('cancelar'), 0)
+  assert.equal(w.registros.length, 1)
+  assert.equal(w.f.ocupada(), false)
+})
+
+test('Registrar sin verificar: 200 registra; la cancelación sin confirmar deja el aviso fijo', async () => {
+  const w = await esperando({ servidor: { sin_verificar: ok(cobro({ estado: 'cancelado', sin_verificar: true }), { aviso: PODRIA }) } })
+  await w.f.sinVerificar()
+  assert.equal(w.registros.length, 1)
+  assert.equal(w.pend(), null)
+  assert.equal(w.f.avisos()[0].texto, PODRIA)
+  assert.equal(w.carrito, null)
+  assert.match(w.f.mensajes()[0].texto, /sin verificar/i)
+})
+
+test('Registrar sin verificar: 409 muestra el error y sigue esperando', async () => {
+  for (const [estado, error] of [['pendiente', 'Mercado Pago no permitió cancelar el cobro.'], ['cancelando', 'Esperá a que se confirme la cancelación']]) {
+    const w = await esperando({ servidor: { sin_verificar: { status: 409, cuerpo: { cobro: cobro({ estado }), error } } } })
+    await w.f.sinVerificar()
+    assert.equal(w.pend().error, error)
+    assert.equal(w.pend().cobro.estado, estado)
+    assert.equal(w.registros.length, 0)
+  }
+})
+
+test('acreditado tarde: no se registra solo, queda en "por registrar" y la venta no se vuelve a cargar', async () => {
+  const w = await esperando({ servidor: { verificar: ok(pagado({ tardio: true })) } })
+  await w.f.tick()
+  await w.f.tick()
+  assert.equal(w.registros.length, 0)
+  assert.equal(w.pend(), null)
+  assert.equal(w.carrito, null)
+  assert.deepEqual(w.f.porRegistrar().map((c) => c.id), [UUID(1)])
+})
+
+test('registrado en otro dispositivo o descartado: termina la espera sin registrar', async () => {
+  const otro = await esperando({ servidor: { verificar: ok(pagado({ registra: 'otro', registrado_en: 'x' })) } })
+  await otro.f.tick()
+  assert.equal(otro.registros.length, 0)
+  assert.equal(otro.pend(), null)
+  assert.equal(otro.carrito, null)
+
+  const desc = await esperando({ servidor: { verificar: ok(cobro({ estado: 'descartado' })) } })
+  await desc.f.tick()
+  assert.equal(desc.pend(), null)
+  assert.equal(desc.carrito, null)
+  assert.equal(desc.f.guardadas().length, 1, 'la venta no se pierde')
+})
+
+// ---------------------------------------------------------------------------
+// Avisos de plata
+// ---------------------------------------------------------------------------
+async function conAviso(extra = {}) {
+  const w = await esperando({ servidor: { cancelar: ok(cobro({ estado: 'cancelado' }), { aviso: VIVA }), ...extra } })
+  await w.f.cancelar()
+  w.llamadas.length = 0
+  return w
+}
+
+test('aviso de plata: queda fijo, sobrevive a recargar y se vuelve a verificar sin bucle apretado', async () => {
+  const w = await conAviso({ verificar: ok(cobro({ estado: 'cancelado' }), { aviso: VIVA }) })
+  assert.deepEqual(w.carrito, TICKET())
+  assert.equal(w.f.avisos()[0].texto, VIVA)
+  const f2 = Flujo.crearFlujo(w.deps())
+  assert.equal(f2.avisos().length, 1)
+  await f2.tick()
+  await f2.tick()
+  assert.equal(w.cuantas('verificar'), 1)
+  w.ahora += 31_000
+  await f2.tick()
+  assert.equal(w.cuantas('verificar'), 2)
+})
+
+test('aviso de plata: solo se va cuando verificar responde sin aviso', async () => {
+  const w = await conAviso()
+  for (const r of [{ red: true }, { status: 502, cuerpo: { cobro: cobro({ estado: 'cancelado' }), error: 'Mercado Pago no respondió.' } },
+    { status: 404, cuerpo: { message: 'no' } }, ok(cobro({ estado: 'cancelado' }), { aviso: NO_ENCONTRADO })]) {
+    w.servidor.verificar = r
+    await w.f.verificarCobro(UUID(1))
+    assert.equal(w.f.avisos().length, 1, JSON.stringify(r))
+  }
+  assert.equal(w.f.avisos()[0].texto, NO_ENCONTRADO)
+  w.servidor.verificar = ok(cobro({ estado: 'cancelado' }))
+  await w.f.verificarCobro(UUID(1))
+  assert.deepEqual(w.f.avisos(), [])
+})
+
+test('aviso de plata: errores reconectar y "no coincide" se muestran tal como vienen', async () => {
+  const w = await conAviso()
+  w.servidor.verificar = { status: 409, cuerpo: { cobro: cobro({ estado: 'cancelado' }), error: 'La order no coincide.', codigo: 'reconectar' } }
+  await w.f.verificarCobro(UUID(1))
+  assert.equal(w.f.avisos()[0].error, 'La order no coincide.')
+  assert.equal(w.f.avisos()[0].texto, VIVA)
+})
+
+test('cancelar un cobro cerrado: primero verificar; sin la order encontrada no se llama a cancelar', async () => {
+  const w = await conAviso({ verificar: ok(cobro({ estado: 'cancelado' }), { aviso: NO_ENCONTRADO }) })
+  w.servidor.cancelar = ok(cobro({ estado: 'cancelado' }))
+  await w.f.cancelarCobro(UUID(1))
+  assert.deepEqual(w.acciones(), ['verificar'])
+  assert.equal(w.f.avisos().length, 1)
+
+  w.llamadas.length = 0
+  w.servidor.verificar = { red: true }
+  await w.f.cancelarCobro(UUID(1))
+  assert.deepEqual(w.acciones(), ['verificar'])
+  assert.equal(w.f.avisos().length, 1)
+
+  w.llamadas.length = 0
+  w.servidor.verificar = ok(cobro({ estado: 'cancelado' }), { aviso: VIVA })
+  await w.f.cancelarCobro(UUID(1))
+  assert.deepEqual(w.acciones(), ['verificar', 'cancelar'])
+  assert.deepEqual(w.f.avisos(), [])
+})
+
+test('el aviso de "order viva" que reconoce la app es el que manda el servidor', () => {
+  const server = readFileSync(new URL('../supabase/functions/_shared/resolver.js', import.meta.url), 'utf8')
+  const texto = /ordenViva: '([^']+)'/.exec(server)[1]
+  assert.match(texto, Flujo.ORDEN_VIVA)
+  for (const otro of [NO_ENCONTRADO, PODRIA]) assert.doesNotMatch(otro, Flujo.ORDEN_VIVA)
+})
+
+test('volver a verificar un aviso no pide redibujar las pantallas si las ventas no cambiaron', async () => {
+  const w = await conAviso({ verificar: ok(cobro({ estado: 'cancelado' }), { aviso: VIVA }) })
+  const pedidos = []
+  const f = Flujo.crearFlujo({ ...w.deps(), cambio: (q) => pedidos.push(q) })
+  await f.verificarCobro(UUID(1))
+  assert.ok(pedidos.length > 0)
+  assert.ok(pedidos.every((q) => !q.datos), JSON.stringify(pedidos))
+})
+
+test('aviso de plata: descartarlo a mano lo saca', async () => {
+  const w = await conAviso()
+  w.f.descartarAviso(UUID(1))
+  assert.deepEqual(w.f.avisos(), [])
+})
+
+test('registrado sin verificar y después se paga: la venta pasa a verificada y no se registra otra', async () => {
+  const sv = cobro({ estado: 'cancelado', sin_verificar: true })
+  const w = await esperando({ servidor: { sin_verificar: ok(sv, { aviso: PODRIA }) } })
+  await w.f.sinVerificar()
+  w.servidor.verificar = ok(pagado({ sin_verificar: true, registra: DISP, registrado_en: 'x' }))
+  await w.f.verificarCobro(UUID(1))
+  assert.deepEqual(w.verificadas, [[UUID(1), '2026-11-28T12:05:00.000Z']])
+  assert.equal(w.registros.length, 1)
+  assert.deepEqual(w.f.avisos(), [])
+  assert.deepEqual(w.f.porRegistrar(), [])
+})
+
+test('sin verificar que ya está pagado al registrarlo: queda verificado', async () => {
+  const w = await esperando({ servidor: { sin_verificar: ok(pagado({ sin_verificar: true })) } })
+  await w.f.sinVerificar()
+  assert.equal(w.registros.length, 1)
+  assert.equal(w.verificadas.length, 1)
+})
+
+test('un cerrado con aviso que resulta pagado pasa a "por registrar"', async () => {
+  const w = await conAviso({ verificar: ok(pagado({ tardio: true })) })
+  await w.f.verificarCobro(UUID(1))
+  assert.deepEqual(w.f.avisos(), [])
+  assert.deepEqual(w.f.porRegistrar().map((c) => c.id), [UUID(1)])
+  assert.equal(w.registros.length, 0)
+})
+
+// ---------------------------------------------------------------------------
+// Cobros por registrar
+// ---------------------------------------------------------------------------
+test('por registrar: solo los automáticos se registran solos', async () => {
+  const mio = pagado({ id: UUID(2) }), ajeno = pagado({ id: UUID(3), dispositivo: 'otro' }), tarde = pagado({ id: UUID(4), tardio: true })
+  const w = mundo({ servidor: { listar: lista(mio, ajeno, tarde) } })
+  await w.f.cargarEstado()
+  await w.f.refrescar()
+  await w.f.tick()
+  assert.deepEqual(w.registros.map((r) => r.id), [UUID(2)])
+  assert.deepEqual(w.f.porRegistrar().map((c) => c.id), [UUID(3), UUID(4)])
+})
+
+test('por registrar: si ya está registrado acá pero el servidor lo lista, solo se le avisa y no se ofrece', async () => {
+  const w = mundo({
+    servidor: { listar: lista(pagado({ dispositivo: 'otro' })) }, movimientos: [{ id: `mp-${UUID(1)}-0`, mpCobro: UUID(1) }],
+    registrar: () => ({ resultado: 'ya_registrado', avisado: true }),
+  })
+  await w.f.cargarEstado()
+  await w.f.refrescar()
+  assert.deepEqual(w.f.porRegistrar(), [])
+  await w.f.tick()
+  assert.equal(w.registros.length, 1)
+  assert.deepEqual(w.f.mensajes(), [])
+})
+
+for (const resultado of ['sin_conexion', 'en_curso', 'registrado_sin_avisar']) {
+  test(`por registrar: ${resultado} se reintenta después de 30 s, no en cada vuelta`, async () => {
+    const r = resultado === 'registrado_sin_avisar' ? { resultado: 'registrado', avisado: false, guardado: true } : { resultado }
+    const w = mundo({ servidor: { listar: lista(pagado()) }, registrar: () => r })
+    await w.f.cargarEstado()
+    await w.f.refrescar()
+    await w.f.tick()
+    await w.f.tick()
+    assert.equal(w.registros.length, 1)
+    w.ahora += 31_000
+    await w.f.tick()
+    assert.equal(w.registros.length, 2)
+  })
+}
+
+for (const resultado of ['revisar', 'sin_permiso', 'error']) {
+  test(`por registrar: ${resultado} no se reintenta solo`, async () => {
+    const w = mundo({ servidor: { listar: lista(pagado()) }, registrar: () => ({ resultado, marca: 5 }) })
+    await w.f.cargarEstado()
+    await w.f.refrescar()
+    await w.f.tick()
+    w.ahora += 3_600_000
+    await w.f.tick()
+    assert.equal(w.registros.length, 1)
+    assert.equal(w.f.ultimo(UUID(1)).resultado, resultado)
+    assert.equal(w.f.porRegistrar().length, 1)
+  })
+}
+
+test('por registrar: sin caja abierta no se llama; al abrirla se registra', async () => {
+  const w = mundo({ servidor: { listar: lista(pagado()) }, sesiones: [] })
+  await w.f.cargarEstado()
+  await w.f.refrescar()
+  await w.f.tick()
+  assert.equal(w.registros.length, 0)
+  w.sesiones.push({ id: 's2' })
+  await w.f.tick()
+  assert.equal(w.registros.length, 1)
+})
+
+test('Registrar acá fuerza; con un pedido en curso no se manda otro ni se da por usada la confirmación', async () => {
+  const d = diferido()
+  const w = mundo({ servidor: { listar: lista(pagado({ dispositivo: 'otro' })) }, registrar: () => d.p })
+  await w.f.refrescar()
+  const una = w.f.registrarAca(UUID(1))
+  await vuelta()
+  assert.equal(w.f.ocupado(UUID(1)), true)
+  assert.equal((await w.f.registrarAca(UUID(1))).resultado, 'ocupado')
+  assert.equal((await w.f.confirmarRevisado(UUID(1), 123)).resultado, 'ocupado')
+  assert.equal(w.registros.length, 1)
+  assert.deepEqual(w.registros[0].op, { forzar: true })
+  d.soltar({ resultado: 'sin_caja' })
+  await una
+  assert.equal(w.f.ocupado(UUID(1)), false)
+})
+
+test('revisar: solo se manda la marca que la persona revisó, nunca la de una respuesta sin nueva confirmación', async () => {
+  const marcas = [{ resultado: 'revisar', marca: 100 }, { resultado: 'revisar', marca: 200 }]
+  const w = mundo({ servidor: { listar: lista(pagado()) }, registrar: () => marcas.shift() || { resultado: 'registrado', avisado: true } })
+  await w.f.cargarEstado()
+  await w.f.refrescar()
+  await w.f.tick()
+  const r = await w.f.confirmarRevisado(UUID(1), 100)
+  assert.deepEqual(r, { resultado: 'revisar', marca: 200 })
+  w.ahora += 3_600_000
+  await w.f.tick()
+  assert.deepEqual(w.registros.map((x) => x.op), [{}, { forzar: true, revisado: 100 }])
+  for (const mala of [null, undefined, true, '200']) assert.equal((await w.f.confirmarRevisado(UUID(1), mala)).resultado, 'error')
+  assert.equal(w.registros.length, 2)
+})
+
+test('mensajes: uno claro para cada resultado, avisado:false y guardado:false', () => {
+  const textos = new Map()
+  for (const resultado of Reglas.RESULTADOS) {
+    const m = Flujo.mensajeRegistro({ resultado, avisado: true, guardado: true, error: 'detalle' }, pagado())
+    assert.ok(m.texto.length > 10, resultado)
+    textos.set(resultado, m.texto)
+  }
+  assert.equal(new Set(textos.values()).size, Reglas.RESULTADOS.length)
+  assert.equal(textos.get('registrado'), '✓ Acreditado. Venta registrada.')
+  assert.match(textos.get('error'), /detalle/)
+  assert.match(textos.get('revisar'), /stock/)
+  assert.match(Flujo.mensajeRegistro({ resultado: 'registrado', avisado: false, guardado: true }, pagado()).texto, /avisar/i)
+  const sinGuardar = Flujo.mensajeRegistro({ resultado: 'registrado', avisado: true, guardado: false }, pagado())
+  assert.equal(sinGuardar.grave, true)
+  assert.match(sinGuardar.texto, /no se pudo guardar/i)
+  assert.match(Flujo.mensajeRegistro({ resultado: 'ya_registrado', avisado: false }, pagado()).texto, /avisar/i)
+  assert.match(Flujo.mensajeRegistro({ resultado: 'registrado', avisado: true, guardado: true }, cobro({ estado: 'cancelado', sin_verificar: true })).texto, /sin verificar/i)
+})
+
+test('descartar: saca el cobro; si el servidor se niega se muestra su error; uno sin verificar no se puede', async () => {
+  const w = mundo({ servidor: { listar: lista(pagado({ dispositivo: 'otro' })), descartar: [{ status: 409, cuerpo: { cobro: pagado(), error: 'Ese cobro no se puede descartar.' } }, ok(cobro({ estado: 'descartado' }))] } })
+  await w.f.refrescar()
+  assert.equal(await w.f.descartar(UUID(1)), false)
+  assert.equal(w.f.nota(UUID(1)), 'Ese cobro no se puede descartar.')
+  assert.equal(w.f.porRegistrar().length, 1)
+  assert.equal(await w.f.descartar(UUID(1)), true)
+  assert.deepEqual(w.f.porRegistrar(), [])
+
+  const sv = mundo({ servidor: { listar: lista(cobro({ estado: 'cancelado', sin_verificar: true, dispositivo: 'otro' })) } })
+  await sv.f.refrescar()
+  assert.equal(await sv.f.descartar(UUID(1)), false)
+  assert.equal(sv.cuantas('descartar'), 0)
+})
+
+test('por registrar: la lista se recuerda sin internet', async () => {
+  const w = mundo({ servidor: { listar: lista(pagado({ dispositivo: 'otro' })) } })
+  await w.f.refrescar()
+  w.online = false
+  assert.equal(Flujo.crearFlujo(w.deps()).porRegistrar().length, 1)
+})
+
+test('un cobro abierto de otro dispositivo se ve, y se puede verificar y cancelar', async () => {
+  const ajeno = cobro({ dispositivo: 'otro' })
+  const w = mundo({ servidor: { listar: lista(ajeno), cancelar: ok(cobro({ estado: 'cancelado', dispositivo: 'otro' })) } })
+  await w.f.refrescar()
+  assert.equal(w.f.abiertos().length, 1)
+  await w.f.cancelarCobro(UUID(1))
+  assert.deepEqual(w.acciones(), ['listar', 'cancelar'])
+  assert.deepEqual(w.f.abiertos(), [])
+  assert.equal(w.carrito, null, 'no carga la venta de otro')
+})
+
+test('un pedido que nunca contesta no deja la espera trabada', async () => {
+  const w = mundo({ servidor: { verificar: () => new Promise(() => {}), crear: creado(cobro()) } })
+  w.f = Flujo.crearFlujo({ ...w.deps(), plazo: 20 })
+  await w.cobrar()
+  await w.f.verificar()
+  assert.equal(w.pend().falla, true)
+  assert.equal(w.f.ocupada(), false)
+})
+
+test('un "preparando" abandonado (la app se cerró antes de pedir) devuelve la venta después de un minuto', async () => {
+  const w = mundo()
+  w.almacen.setItem('caja_mp_pendiente', JSON.stringify({ token: 't', fase: 'preparando', id: null, datos: datos(), ticket: TICKET(), total: 2000, monto: 2000, ts: w.ahora }))
+  await w.f.tick()
+  assert.equal(w.carrito, null)
+  w.ahora += 61_000
+  await w.f.tick()
+  assert.deepEqual(w.carrito, TICKET())
+  assert.equal(w.pend(), null)
+  assert.equal(w.cuantas('crear'), 0)
+})
+
+test('dos pestañas: solo la que saca la espera guardada devuelve la venta', async () => {
+  const w = await esperando({ servidor: { verificar: ok(cobro({ estado: 'vencido' })) } })
+  const d = diferido()
+  w.servidor.verificar = () => d.p
+  const f2 = Flujo.crearFlujo(w.deps())
+  let cargas = 0
+  const base = w.deps().ticket
+  const cuenta = { ...base, cargar: (t) => { cargas++; return base.cargar(t) } }
+  const f3 = Flujo.crearFlujo({ ...w.deps(), ticket: cuenta })
+  const f4 = Flujo.crearFlujo({ ...w.deps(), ticket: cuenta })
+  const todo = [f3.tick(), f4.tick()]
+  await vuelta()
+  d.soltar(ok(cobro({ estado: 'vencido' })))
+  await Promise.all(todo)
+  assert.equal(cargas, 1)
+  assert.equal(f2.pendiente(), null)
+  assert.deepEqual(w.f.guardadas(), [])
+})
+
+// ---------------------------------------------------------------------------
+// Negativas, cancelar un cerrado y carreras
+// ---------------------------------------------------------------------------
+for (const [boton, accion] of [['cancelar', 'cancelar'], ['sinVerificar', 'sin_verificar']]) {
+  test(`${accion} negado: el error no lo borra la consulta siguiente y se puede dejar la espera a un lado`, async () => {
+    const w = await esperando({ servidor: { [accion]: { status: 409, cuerpo: { cobro: cobro(), error: 'Mercado Pago no permitió cancelar el cobro.' } }, verificar: ok(cobro()) } })
+    await w.f[boton]()
+    await w.f.tick()
+    await w.f.tick()
+    assert.equal(w.cuantas('verificar') >= 1, true)
+    assert.equal(w.pend().errorAccion, 'Mercado Pago no permitió cancelar el cobro.')
+    assert.equal(w.f.puedeApartar(), true)
+    await w.f.verificar()
+    assert.equal(w.pend().errorAccion, null, 'el botón siguiente lo limpia')
+    assert.equal(w.f.puedeApartar(), false)
+  })
+}
+
+test('con la cancelación en curso o sin confirmar la order también se puede dejar la espera a un lado', async () => {
+  const w = await esperando({ servidor: { cancelar: ok(cobro({ estado: 'cancelando' })) } })
+  assert.equal(w.f.puedeApartar(), false)
+  await w.f.cancelar()
+  assert.equal(w.f.puedeApartar(), true)
+  const c = mundo({ servidor: { crear: creado(cobro({ estado: 'creando' }), { aviso: 'sin confirmar' }) } })
+  await c.cobrar()
+  assert.equal(c.f.puedeApartar(), true)
+})
+
+test('cancelar que encuentra el cobro ya cerrado sin verificar: verifica, porque cancelar no busca la order', async () => {
+  const sv = cobro({ estado: 'cancelado', sin_verificar: true })
+  const w = await esperando({ servidor: { cancelar: ok(sv), verificar: ok(sv, { aviso: NO_ENCONTRADO }) } })
+  await w.f.cancelar()
+  assert.deepEqual(w.acciones().slice(0, 2), ['cancelar', 'verificar'])
+  assert.equal(w.f.avisos()[0].texto, NO_ENCONTRADO)
+  assert.equal(w.registros.length, 1)
+
+  const ajeno = cobro({ dispositivo: 'otro', estado: 'cancelado', sin_verificar: true })
+  const o = mundo({ servidor: { listar: lista(cobro({ dispositivo: 'otro' })), cancelar: ok(ajeno), verificar: ok(ajeno, { aviso: VIVA }) } })
+  await o.f.refrescar()
+  await o.f.cancelarCobro(UUID(1))
+  assert.deepEqual(o.acciones(), ['listar', 'cancelar', 'verificar'])
+  assert.equal(o.f.avisos()[0].texto, VIVA)
+})
+
+test('una lista vieja que llega durante el registro no hace desaparecer un cobro que no se pudo registrar', async () => {
+  const d = diferido()
+  const w = mundo({ servidor: { listar: lista(pagado()) }, registrar: () => d.p })
+  await w.f.refrescar()
+  const una = w.f.registrarAca(UUID(1))
+  w.servidor.listar = lista(cobro())
+  await w.f.refrescar()
+  d.soltar({ resultado: 'sin_conexion' })
+  await una
+  assert.deepEqual(w.f.porRegistrar().map((c) => c.id), [UUID(1)])
+})
+
+test('recuperar compara contra la venta como la guarda el servidor (normalizarVenta)', async () => {
+  const { normalizarVenta } = await import('../supabase/functions/_shared/resolver.js')
+  const r = Reglas.ventaParaCobro({
+    lineas: [{ productId: null, name: '  Baño  ', price: 1.15, qty: 3 }, { productId: 'uni', name: 'Pipeta', price: 1000, qty: 1 }],
+    ajuste: -10, cliente: '  Luna  ', pagos: [{ method: 'qr', account: '' }, { method: 'efectivo', amount: 100, account: 'c' }, { method: 'transferencia', amount: 50 }],
+    auto: 0, via: 'qr', cuentaPorDefecto: 'b', sesionId: 's1', dispositivo: DISP,
+  })
+  const s = normalizarVenta(r.datos)
+  const delServidor = cobro({ cuenta: s.cuenta, via: s.via, venta: JSON.parse(JSON.stringify(s.venta)), sesion_id: s.sesionId })
+  assert.equal(Flujo.coincide(delServidor, { datos: r.datos, previos: [] }), true)
+})
+
+// ---------------------------------------------------------------------------
+// Cierre de caja
+// ---------------------------------------------------------------------------
+async function paraCerrar(servidor = {}) {
+  const w = mundo({ servidor })
+  await w.f.cargarEstado()
+  return w
+}
+
+test('cierre: con un cobro pendiente en este dispositivo no se puede, ni sin internet', async () => {
+  const w = await esperando()
+  assert.match((await w.f.revisarCierre('s1')).bloqueo, /este dispositivo/)
+  w.online = false
+  assert.match((await w.f.revisarCierre('s1')).bloqueo, /este dispositivo/)
+})
+
+test('cierre: con internet, un cobro pendiente en otro dispositivo bloquea', async () => {
+  const w = await paraCerrar({ listar: lista(cobro({ dispositivo: 'otro' })) })
+  assert.match((await w.f.revisarCierre('s1')).bloqueo, /otro dispositivo/)
+})
+
+test('cierre: sin internet o sin respuesta se avisa y se permite', async () => {
+  const w = await paraCerrar({ listar: { red: true } })
+  const r = await w.f.revisarCierre('s1')
+  assert.equal(r.bloqueo, null)
+  assert.match(r.avisos.join(' '), /No se pudo consultar/)
+  w.online = false
+  const r2 = await w.f.revisarCierre('s1')
+  assert.equal(r2.bloqueo, null)
+  assert.match(r2.avisos.join(' '), /Sin internet/)
+})
+
+test('cierre: un cobro pagado sin registrar de esa caja se avisa antes; el de otra caja no', async () => {
+  const w = await paraCerrar({ listar: lista(pagado({ dispositivo: 'otro' })) })
+  const r = await w.f.revisarCierre('s1')
+  assert.equal(r.bloqueo, null)
+  assert.match(r.avisos.join(' '), /sin registrar/)
+  assert.deepEqual((await w.f.revisarCierre('s9')).avisos, [])
+  w.online = false
+  assert.match((await w.f.revisarCierre('s1')).avisos.join(' '), /sin registrar/)
+})
+
+test('cierre: sin nada pendiente no hay avisos', async () => {
+  const w = await paraCerrar()
+  assert.deepEqual(await w.f.revisarCierre('s1'), { bloqueo: null, avisos: [] })
+})

@@ -33,7 +33,9 @@ test('index.html: cada .from( de Supabase pasa por tabla() y no hay otra vía a 
   const usos = new Set([...js.matchAll(/\bsb\s*\.\s*(\w+)/g)].map((m) => m[1]))
   assert.deepEqual([...usos].sort(), ['auth', 'from', 'functions'])
   assert.equal([...js.matchAll(/\.functions\s*\.\s*invoke\s*\(/g)].length, 1)
-  assert.match(js, /const mpCobros = [^\n]*sb\.functions\.invoke\(/)
+  // la única llamada es la de mpFuncion; mp-cobros, mp-config y mp-conectar salen por ahí
+  assert.match(js, /const mpFuncion = [^\n]*sb\.functions\.invoke\(/)
+  assert.match(js, /const mpCobros = [^\n]*mpFuncion\('mp-cobros'/)
   assert.equal([...js.matchAll(/createClient\(/g)].length, 1)
   for (const prohibido of [/\.rpc\s*\(/, /\bsb\s*\.\s*storage\b/, /\.channel\s*\(/, /realtime/i, /XMLHttpRequest/, /WebSocket/,
     /EventSource/, /sendBeacon/, /\/rest\/v1/, /\/functions\/v1/]) {
@@ -54,7 +56,10 @@ test('index.html y sw.js: cobro-mp.js se carga antes del script de la app y qued
   assert.ok(vendor > 0 && regla > vendor && app > regla)
   const sw = leer('sw.js')
   assert.match(sw, /'\.\/cobro-mp\.js'/)
-  assert.match(sw, /const CACHE = 'caja-v31';/)
+  assert.match(sw, /'\.\/cobro-flujo\.js'/)
+  const flujo = HTML.indexOf('<script src="cobro-flujo.js"></script>')
+  assert.ok(flujo > regla && app > flujo)
+  assert.match(sw, /const CACHE = 'caja-v32';/)
 })
 
 // ---------------------------------------------------------------------------
@@ -112,10 +117,12 @@ test('si cobro-mp.js no cargó, la caja abre y vende, pero no toca ninguna tabla
   app.cerrar()
 })
 
-test('sin cobros de Mercado Pago no se llama a ninguna función', async () => {
+test('sin las funciones instaladas solo se pregunta el estado: ningún pedido de cobros', async () => {
   const app = await abrirApp()
   await venderAlgo(app)
+  await app.run('mp.tick()')
   assert.deepEqual(app.cobros.llamadas, [])
+  assert.ok(app.cobros.otras.every((x) => x.nombre === 'mp-config' && x.accion === 'estado'), JSON.stringify(app.cobros.otras))
   app.cerrar()
 })
 

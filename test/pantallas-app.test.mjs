@@ -1,0 +1,861 @@
+// Las pantallas del cobro con Mercado Pago en el index.html real, en el vm sin
+// red (test/app-sandbox.mjs): nada llega a Supabase ni a Mercado Pago.
+// Correr con: node --test test/pantallas-app.test.mjs
+import { test } from 'node:test'
+import assert from 'node:assert/strict'
+import { readFileSync } from 'node:fs'
+
+import { abrirApp, almacen, cobrosFalsos, scriptDeApp } from './app-sandbox.mjs'
+
+const HTML = readFileSync(new URL('../index.html', import.meta.url), 'utf8')
+const UUID = (n) => `0f8b3c2e-5d4a-4b6c-9e1f-${String(n).padStart(12, '0')}`
+const DISP = 'disp-mostrador'
+const VIVA = 'Mercado Pago todavía permite pagar este cobro aunque acá figure cerrado. Cancelalo o revisalo en Mercado Pago antes de cobrar de otra forma.'
+const NADA = { conectada: false, reconectar: false, pos: null, terminalId: null }
+const LISTA_B = { conectada: true, reconectar: false, pos: { nombre: 'Mostrador', qrImagen: 'https://img.test/qr-b.png' }, terminalId: 'TERM1' }
+const cuentas = (extra = {}) => Object.fromEntries([...'abcdefghij'].map((k) => [k, extra[k] || NADA]))
+
+// mp-config y mp-cobros de mentira, con los cobros en memoria.
+function servidorFalso({ estado = cuentas({ b: LISTA_B }), cobros = [] } = {}) {
+  const falso = cobrosFalsos(cobros)
+  const s = { falso, estado, siguiente: 1, crear: null, respuestas: {}, listarFalla: false }
+  const nuevo = (d) => ({
+    id: UUID(s.siguiente++), cuenta: d.cuenta, via: d.via,
+    monto: d.pagos.find((p) => p.auto).monto, estado: 'pendiente', qr_data: null,
+    venta: { items: d.items, ajuste: d.ajuste, cliente: d.cliente, pagos: d.pagos }, sesion_id: d.sesion_id, dispositivo: d.dispositivo,
+    registra: null, registrado_en: null, sin_verificar: false, tardio: false, acreditado_en: null,
+    expira_en: '2026-11-28T12:10:00.000Z',
+  })
+  falso.funciones = (nombre, body) => {
+    if (s.estado === null) return null
+    if (s.respuestas[body.accion || nombre]) return s.respuestas[body.accion || nombre](body)
+    if (nombre === 'mp-config' && body.accion === 'estado') return { status: 200, cuerpo: { cuentas: s.estado } }
+    return null
+  }
+  falso.responder = (body, filas) => {
+    if (s.respuestas[body.accion]) return s.respuestas[body.accion](body, filas)
+    if (body.accion === 'listar') {
+      if (s.listarFalla) return 'red'
+      const abierto = (c) => ['creando', 'pendiente', 'cancelando'].includes(c.estado)
+      return { status: 200, cuerpo: { cobros: [...filas.values()].filter((c) => abierto(c) || (!c.registrado_en && c.estado !== 'descartado' && (c.estado === 'acreditado' || c.sin_verificar))) } }
+    }
+    if (body.accion === 'crear') {
+      const c = nuevo(body)
+      filas.set(c.id, c)
+      return { status: 201, cuerpo: { cobro: c } }
+    }
+    const c = filas.get(body.id)
+    if (!c) return undefined
+    if (body.accion === 'verificar') return { status: 200, cuerpo: { cobro: c } }
+    if (body.accion === 'cancelar') { if (c.estado === 'pendiente') c.estado = 'cancelado'; return { status: 200, cuerpo: { cobro: c } } }
+    if (body.accion === 'sin_verificar') { c.estado = 'cancelado'; c.sin_verificar = true; return { status: 200, cuerpo: { cobro: c } } }
+    if (body.accion === 'descartar') { c.estado = 'descartado'; return { status: 200, cuerpo: { cobro: c } } }
+    return undefined
+  }
+  s.pagar = (id, resto = {}) => Object.assign(falso.filas.get(id), { estado: 'acreditado', acreditado_en: '2026-11-28T12:05:00.000Z' }, resto)
+  return s
+}
+const cobroAjeno = (n, resto = {}) => ({
+  id: UUID(n), cuenta: 'b', via: 'qr', monto: 3000, estado: 'acreditado', qr_data: null,
+  venta: { items: [{ productId: 'uni', name: 'Pipeta · Unidad', precio: 3000, cantidad: 1 }], ajuste: 0, cliente: 'Otro', pagos: [{ metodo: 'qr', monto: 3000, auto: true, cuenta: 'b' }] },
+  sesion_id: 's1', dispositivo: 'disp-otro', registra: null, registrado_en: null, sin_verificar: false, tardio: false,
+  acreditado_en: '2026-11-28T12:05:00.000Z', expira_en: '2026-11-28T12:10:00.000Z', ...resto,
+})
+
+const SEMILLA = `S.sessions.push({id:'s1', openedAt:new Date().toISOString(), opening:0});
+  S.products.push({id:'uni', name:'Pipeta', presentation:'Unidad', barcode:'1', price:3000, stock:5},
+                  {id:'x', name:'Collar', barcode:'2', price:500, stock:1});
+  persist('sessions'); persist('products');`
+const CARRITO = (metodo = 'qr', cuenta = 'b') => `cart = [{productId:'uni', name:'Pipeta · Unidad', price:3000, qty:2}];
+  pay = [{method:'${metodo}', amount:0, account:'${cuenta}'}]; who = 'Luna'; adj = 0; view = 'vender'; render();`
+
+async function asentar(app) {
+  await app.run('typeof mpArranque === "undefined" ? null : mpArranque')
+  await new Promise((r) => setTimeout(r, 15))
+}
+async function abrir({ servidor = servidorFalso(), semilla = true, ...opciones } = {}) {
+  const local = opciones.local || almacen()
+  local.setItem('caja_mp_dispositivo', DISP)
+  const app = await abrirApp({ cobros: servidor.falso, ...opciones, local })
+  await asentar(app)
+  if (semilla) {
+    app.run(SEMILLA)
+    assert.equal(await app.run('sync(true)'), opciones.online !== false)
+  }
+  app.servidor = servidor
+  return app
+}
+async function reabrir(app) {
+  app.cerrar()
+  const otra = await abrirApp({ disco: app.disco, local: app.local, nube: app.nube, cobros: app.cobros })
+  await asentar(otra)
+  otra.servidor = app.servidor
+  return otra
+}
+const json = (app, expr) => JSON.parse(app.run(`JSON.stringify(${expr})`))
+const stock = (app) => json(app, 'Object.fromEntries(S.products.map(p => [p.id, p.stock]))')
+const pend = (app) => JSON.parse(app.local.getItem('caja_mp_pendiente') || 'null')
+const acciones = (app) => app.cobros.llamadas.map((b) => b.accion)
+const crearon = (app) => app.cobros.llamadas.filter((b) => b.accion === 'crear')
+const barra = (app) => app.html('#mpbar')
+const ticket = (app) => app.html('#cartBox')
+const hasta = async (cond) => {
+  const fin = Date.now() + 3000
+  while (!cond()) {
+    if (Date.now() > fin) throw new Error('No se cumplió: ' + cond)
+    await new Promise((r) => setTimeout(r, 5))
+  }
+}
+// Cobrar la venta cargada con Mercado Pago y quedar en la espera.
+async function enEspera(opciones = {}, metodo = 'qr') {
+  const app = await abrir(opciones)
+  app.run(CARRITO(metodo))
+  await app.run('mpCobrarAuto()')
+  assert.ok(pend(app) && pend(app).id, 'quedó en espera: ' + JSON.stringify(app.avisos))
+  return app
+}
+
+// Todo onclick/onchange que se dibuja tiene que existir en la app.
+function manejadoresValidos(app, html) {
+  for (const m of html.matchAll(/on(?:click|change)="([^"]*)"/g)) {
+    for (const f of m[1].matchAll(/(?:^|;)\s*([A-Za-z_$][\w$]*)(\.[A-Za-z_$][\w$]*)?\(/g)) {
+      if (['if', 'window', 'this'].includes(f[1])) continue
+      assert.equal(app.run(`typeof ${f[1]}${f[2] || ''}`), 'function', 'no existe: ' + m[1])
+    }
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Regla principal: sin la integración, todo como hoy
+// ---------------------------------------------------------------------------
+const PANTALLAS = `(() => { const out = {};
+  cart = [{productId:'uni', name:'Pipeta · Unidad', price:3000, qty:2}]; pay = [{method:'qr', amount:0, account:'b'}, {method:'tarjeta', amount:100, account:'b'}];
+  view = 'vender'; render(); out.ticket = $('#cartBox').innerHTML; out.vender = $('#app').innerHTML;
+  view = 'caja'; render(); out.caja = $('#app').innerHTML.replace(/desde [^<]+</, '<');
+  ganUnlocked = true; view = 'config'; render(); out.config = $('#app').innerHTML;
+  cart = []; pay = [{method:'efectivo', amount:0}]; return out; })()`
+
+async function pantallas(opciones) {
+  const app = await abrir(opciones)
+  const out = json(app, PANTALLAS)
+  out.barra = barra(app)
+  return { app, out }
+}
+
+test('sin funciones, sin cuentas, sin internet o sin cobro-flujo.js: las pantallas son las de hoy', async () => {
+  const sinModulo = await pantallas({ sinFlujo: true })
+  const sinFunciones = await pantallas({ servidor: servidorFalso({ estado: null }) })
+  const mudo = servidorFalso(); mudo.respuestas.estado = () => 'red'
+  const sinRespuesta = await pantallas({ servidor: mudo })
+  for (const { app, out } of [sinFunciones, sinRespuesta]) {
+    assert.deepEqual(out, sinModulo.out)
+    assert.equal(out.barra, '')
+    assert.deepEqual(app.cobros.llamadas, [])
+  }
+  assert.doesNotMatch(sinModulo.out.ticket + sinModulo.out.config, /Mercado Pago"|mpC|Ya lo cobré/)
+  assert.match(sinModulo.out.ticket, />Cobrar</)
+
+  const sinCuentas = await pantallas({ servidor: servidorFalso({ estado: cuentas() }) })
+  assert.equal(sinCuentas.out.ticket, sinModulo.out.ticket)
+  assert.equal(sinCuentas.out.vender, sinModulo.out.vender)
+  assert.equal(sinCuentas.out.caja, sinModulo.out.caja)
+  assert.equal(sinCuentas.out.barra, '')
+  assert.match(sinCuentas.out.config, /Conectar con Mercado Pago/, 'con estado ok aparecen los controles')
+  for (const x of [sinModulo, sinFunciones, sinRespuesta, sinCuentas]) x.app.cerrar()
+})
+
+test('sin internet no se ofrece el cobro automático y la venta manual funciona', async () => {
+  const app = await abrir()
+  app.navegador.onLine = false
+  app.run(CARRITO())
+  assert.doesNotMatch(ticket(app), /mpCobrarAuto/)
+  app.run('cobrar()')
+  assert.equal(app.run('S.movements.length'), 1)
+  assert.equal(app.run('S.movements[0].mpCobro'), undefined)
+  app.cerrar()
+})
+
+test('si dibujar la integración falla, la caja igual dibuja el ticket y cobra a mano', async () => {
+  const app = await abrir()
+  app.run(`mp.opciones = () => { throw new Error('roto') }; mp.esperaVisible = () => { throw new Error('roto') }; mp.hayAlgo = () => { throw new Error('roto') };`)
+  app.run(CARRITO())
+  assert.match(ticket(app), /onclick="cobrar\(\)">Cobrar</)
+  app.run('cobrar()')
+  assert.equal(app.run('S.movements.length'), 1)
+  app.cerrar()
+})
+
+// ---------------------------------------------------------------------------
+// Vender
+// ---------------------------------------------------------------------------
+test('vender: QR ofrece "Cobrar" y "Ya lo cobré"; tarjeta con posnet, "Mandar al posnet" y "Ya lo cobré"', async () => {
+  const app = await abrir()
+  app.run(CARRITO('qr'))
+  assert.match(ticket(app), /onclick="mpCobrarAuto\(\)"[^>]*>Cobrar</)
+  assert.match(ticket(app), /onclick="cobrar\(\)"[^>]*>Ya lo cobré</)
+  manejadoresValidos(app, ticket(app))
+  app.run(CARRITO('tarjeta'))
+  assert.match(ticket(app), /onclick="mpCobrarAuto\(\)"[^>]*>Mandar al posnet</)
+  assert.match(ticket(app), />Ya lo cobré</)
+  app.run(CARRITO('qr', 'a'))
+  assert.doesNotMatch(ticket(app), /mpCobrarAuto|Ya lo cobré/, 'una cuenta sin conectar funciona como hoy')
+  app.run(CARRITO('efectivo'))
+  assert.doesNotMatch(ticket(app), /mpCobrarAuto/)
+  app.cerrar()
+})
+
+test('vender: "Ya lo cobré" registra como hoy, sin crear ningún cobro', async () => {
+  const app = await abrir()
+  app.run(CARRITO('tarjeta') + 'cobrar();')
+  assert.equal(app.run('S.movements.length'), 1)
+  assert.equal(app.run('S.movements[0].verified === undefined && S.movements[0].mpCobro === undefined'), true)
+  assert.deepEqual(crearon(app), [])
+  app.cerrar()
+})
+
+test('vender: con dos pagos posibles se elige cuál se cobra; solo uno es automático', async () => {
+  const app = await abrir()
+  app.run(`cart = [{productId:'uni', name:'Pipeta · Unidad', price:3000, qty:2}];
+    pay = [{method:'qr', amount:0, account:'b'}, {method:'tarjeta', amount:1000, account:'b'}]; view = 'vender'; render();`)
+  assert.match(ticket(app), /onchange="mpElegirAuto\(this\.value\)"/)
+  app.run('mpElegirAuto(1)')
+  assert.match(ticket(app), />Mandar al posnet</)
+  await app.run('mpCobrarAuto()')
+  const [p] = crearon(app)
+  assert.equal(p.via, 'point')
+  assert.deepEqual(p.pagos.map((x) => [x.metodo, x.monto, x.auto]), [['qr', 5000, false], ['tarjeta', 1000, true]])
+  app.cerrar()
+})
+
+test('vender: al editar una venta no se ofrece cobro automático', async () => {
+  const app = await abrir()
+  app.run(CARRITO('efectivo') + `cobrar(); editarVenta(S.movements[0].id); pay = [{method:'qr', amount:0, account:'b'}]; drawCart();`)
+  assert.doesNotMatch(ticket(app), /mpCobrarAuto/)
+  await app.run('mpCobrarAuto()')
+  assert.deepEqual(crearon(app), [])
+  app.cerrar()
+})
+
+test('vender: el importe que se muestra y se cobra es el de ventaParaCobro (centavos), no totals()', async () => {
+  const app = await abrir()
+  app.run(`cart = [{productId:null, name:'Baño', price:1.15, qty:1}]; adj = -10; pay = [{method:'qr', amount:0, account:'b'}]; view = 'vender'; render();`)
+  assert.equal(app.run('totals().total'), 1.03, 'el caso difiere en un centavo')
+  assert.ok(ticket(app).includes(`class="total">${app.run('fmt(1.04)')}<`), ticket(app))
+  await app.run('mpCobrarAuto()')
+  assert.equal(crearon(app)[0].pagos[0].monto, 1.04)
+  assert.equal(pend(app).monto, 1.04)
+  assert.ok(app.html('#app').includes(app.run('fmt(1.04)')))
+  app.cerrar()
+})
+
+test('vender: si ventaParaCobro no deja cobrar se muestra su error y queda cobrar a mano', async () => {
+  const app = await abrir()
+  app.run(`cart = [{productId:null, name:'Baño', price:10.005, qty:1}]; pay = [{method:'qr', amount:0, account:'b'}]; view = 'vender'; render();`)
+  assert.match(ticket(app), /Revisá los precios de la venta/)
+  assert.match(ticket(app), /onclick="mpCobrarAuto\(\)" disabled/)
+  assert.match(ticket(app), />Ya lo cobré</)
+  await app.run('mpCobrarAuto()')
+  assert.match(app.avisos.at(-1), /Revisá los precios/)
+  assert.deepEqual(crearon(app), [])
+  app.cerrar()
+})
+
+test('vender: la confirmación por falta de stock va antes de crear y no toca el stock', async () => {
+  let si = false
+  const app = await abrir({ confirmar: () => si })
+  app.run(CARRITO() + 'cart[0].qty = 9; drawCart();')
+  await app.run('mpCobrarAuto()')
+  assert.deepEqual(app.confirms, ['Stock insuficiente en: Pipeta · Unidad. ¿Cobrar igual? (el stock quedará en 0)'])
+  assert.deepEqual(crearon(app), [])
+  assert.equal(app.run('cart.length'), 1)
+  si = true
+  await app.run('mpCobrarAuto()')
+  assert.equal(crearon(app).length, 1)
+  assert.deepEqual(stock(app), { uni: 5, x: 1 }, 'recién se descuenta al acreditarse')
+  assert.equal(app.run('S.movements.length + S.stocklog.length'), 0)
+  assert.deepEqual(app.toasts, [])
+  app.servidor.pagar(UUID(1))
+  await app.run('mp.tick()')
+  assert.equal(app.confirms.length, 2, 'al registrar no se pregunta de nuevo')
+  assert.deepEqual(stock(app), { uni: 0, x: 1 })
+  app.cerrar()
+})
+
+test('la espera reemplaza al ticket: importe, QR de la caja, tres botones y anuncio', async () => {
+  const app = await enEspera()
+  const html = app.html('#app')
+  assert.match(html, /Esperando el pago…/)
+  assert.match(html, /<img[^>]+src="https:\/\/img\.test\/qr-b\.png"/)
+  assert.match(html, /QR impreso/)
+  for (const b of ['Verificar', 'Cancelar cobro', 'Registrar sin verificar']) assert.match(html, new RegExp('>' + b + '<'))
+  assert.match(html, /role="status"/)
+  assert.doesNotMatch(html, /Agregar a la venta|cartBox|Dejar en espera/)
+  assert.ok(html.includes(app.run('fmt(6000)')))
+  manejadoresValidos(app, html)
+  assert.equal(app.run('cart.length'), 0)
+  assert.deepEqual(pend(app).ticket.cart, [{ productId: 'uni', name: 'Pipeta · Unidad', price: 3000, qty: 2 }])
+  app.run(`view = 'caja'; render()`)
+  assert.match(barra(app), /Cobro en espera/)
+  app.cerrar()
+})
+
+test('en el posnet no se muestra el QR', async () => {
+  const app = await enEspera({}, 'tarjeta')
+  assert.doesNotMatch(app.html('#app'), /<img/)
+  assert.match(app.html('#app'), /posnet/i)
+  app.cerrar()
+})
+
+test('durante la espera no se puede pisar el ticket: ni lector ni "Editar"', async () => {
+  const app = await abrir()
+  app.run(CARRITO('efectivo') + 'cobrar();')
+  app.run(CARRITO())
+  await app.run('mpCobrarAuto()')
+  const teclas = app.escuchas.filter(([t]) => t === 'keydown').map(([, f]) => f)
+  for (const key of ['1', '2', '3', '4', 'Enter']) teclas.forEach((f) => f({ key, preventDefault() {}, target: { tagName: 'BODY' } }))
+  assert.equal(app.run('cart.length'), 0)
+  app.run('editarVenta(S.movements[0].id)')
+  assert.equal(app.run('cart.length'), 0)
+  assert.equal(app.run('editing'), null)
+  assert.match(app.avisos.at(-1), /cobro en espera/i)
+  app.cerrar()
+})
+
+test('acreditado: registra la venta una vez, avisa y deja el ticket vacío; no se sigue consultando', async () => {
+  const app = await enEspera()
+  app.servidor.pagar(UUID(1))
+  await app.run('mp.tick()')
+  assert.equal(app.run('S.movements.length'), 1)
+  assert.equal(app.run('S.movements[0].mpCobro'), UUID(1))
+  assert.deepEqual(stock(app), { uni: 3, x: 1 })
+  assert.match(barra(app), /✓ Acreditado\. Venta registrada\./)
+  assert.match(barra(app), /role="status"/)
+  assert.equal(pend(app), null)
+  assert.equal(app.run('cart.length'), 0)
+  assert.match(app.html('#app'), /Agregar a la venta/)
+  const antes = acciones(app).filter((a) => a === 'verificar').length
+  await app.run('mp.tick()')
+  await app.run('mp.tick()')
+  assert.equal(acciones(app).filter((a) => a === 'verificar').length, antes)
+  assert.equal(app.run('S.movements.length'), 1)
+  app.cerrar()
+})
+
+test('la espera sobrevive a recargar y al cierre por inactividad', async () => {
+  const app = await enEspera()
+  await app.run('autoLogout()')
+  assert.equal(pend(app).id, UUID(1))
+  assert.equal(barra(app), '', 'sin sesión no se muestra nada')
+  const n = acciones(app).length
+  await app.run('mp.tick()')
+  assert.equal(acciones(app).length, n, 'sin sesión no se consulta')
+  const otra = await reabrir(app)
+  otra.run(`view = 'vender'; render()`)
+  assert.match(otra.html('#app'), /Esperando el pago…/)
+  assert.match(otra.html('#app'), /qr-b\.png/)
+  otra.servidor.pagar(UUID(1))
+  await otra.run('mp.tick()')
+  assert.equal(otra.run('S.movements.length'), 1)
+  assert.deepEqual(stock(otra), { uni: 3, x: 1 })
+  otra.cerrar()
+})
+
+test('cancelar: la venta vuelve a quedar cargada igual que antes', async () => {
+  const app = await enEspera()
+  await app.run('mp.cancelar()')
+  assert.deepEqual(json(app, '[cart, pay, adj, who]'), [
+    [{ productId: 'uni', name: 'Pipeta · Unidad', price: 3000, qty: 2 }], [{ method: 'qr', amount: 0, account: 'b' }], 0, 'Luna',
+  ])
+  assert.match(ticket(app), />Ya lo cobré</)
+  assert.equal(app.run('S.movements.length'), 0)
+  app.cerrar()
+})
+
+test('Registrar sin verificar: confirmación con el texto del diseño; registra sin verificar', async () => {
+  let si = false
+  const app = await enEspera({ confirmar: () => si })
+  await app.run('mpRegistrarSinVerificar()')
+  assert.equal(app.confirms.at(-1), 'La venta queda sin verificar. La Caja no puede saber si el cliente pagó de otra forma; si hay que devolver plata, se hace desde Mercado Pago.')
+  assert.ok(!acciones(app).includes('sin_verificar'))
+  si = true
+  await app.run('mpRegistrarSinVerificar()')
+  assert.equal(app.run('S.movements.length'), 1)
+  assert.equal(app.run('S.movements[0].verified'), false)
+  assert.equal(pend(app), null)
+  app.cerrar()
+})
+
+test('sin respuesta del servidor se puede dejar la espera a un lado y vender a mano', async () => {
+  const app = await enEspera()
+  app.servidor.respuestas.verificar = () => 'red'
+  await app.run('mp.tick()')
+  assert.match(app.html('#app'), /Dejar en espera y vender a mano/)
+  app.run('mpApartar()')
+  assert.match(app.html('#app'), /Agregar a la venta/)
+  assert.match(barra(app), /Cobro en espera/)
+  assert.match(barra(app), /Registrar sin verificar/)
+  manejadoresValidos(app, barra(app))
+  app.run(`cart = [{productId:'x', name:'Collar', price:500, qty:1}]; pay = [{method:'efectivo', amount:0}]; drawCart(); cobrar();`)
+  assert.equal(app.run('S.movements.length'), 1)
+  delete app.servidor.respuestas.verificar
+  app.servidor.falso.filas.get(UUID(1)).estado = 'vencido'
+  app.run(`cart = [{productId:'x', name:'Collar', price:500, qty:1}]`)
+  await app.run('mp.tick()')
+  assert.equal(app.run('cart[0].name'), 'Collar', 'no pisa la venta cargada')
+  assert.match(barra(app), /Venta sin cobrar/)
+  app.run('cart = []; mp.cargarGuardada(0)')
+  assert.equal(app.run('cart[0].qty'), 2)
+  app.cerrar()
+})
+
+test('cancelación negada: el error queda a la vista y se puede seguir vendiendo a mano', async () => {
+  const servidor = servidorFalso()
+  const app = await enEspera({ servidor })
+  servidor.respuestas.cancelar = (b, filas) => ({ status: 409, cuerpo: { cobro: filas.get(b.id), error: 'Mercado Pago no permitió cancelar el cobro.' } })
+  await app.run('mp.cancelar()')
+  await app.run('mp.tick()')
+  assert.match(app.html('#app'), /no permitió cancelar/)
+  assert.match(app.html('#app'), /Dejar en espera y vender a mano/)
+  app.cerrar()
+})
+
+test('otra pestaña dejó un cobro en espera: el botón viejo no crea otro y lo dice', async () => {
+  const app = await abrir()
+  app.run(CARRITO())
+  app.local.setItem('caja_mp_pendiente', JSON.stringify({ token: 'otra', fase: 'creando', id: UUID(8), datos: { cuenta: 'b', via: 'qr', items: [] }, ticket: { cart: [] }, total: 1, monto: 1, ts: Date.now() }))
+  await app.run('mpCobrarAuto()')
+  assert.deepEqual(crearon(app), [])
+  assert.match(app.avisos.at(-1), /cobro en espera/i)
+  assert.equal(app.run('cart.length'), 1)
+  app.cerrar()
+})
+
+test('al frenar o mostrar un cobro ajeno se advierte no dejar cargada la misma venta', async () => {
+  const app = await abrir({ servidor: servidorFalso({ cobros: [cobroAjeno(9)] }) })
+  app.run(CARRITO())
+  await app.run('mpCobrarAuto()')
+  assert.match(app.html('#dlg'), /Si es la venta que tenés cargada, cancelala/)
+  app.cerrar()
+})
+
+test('se pierde la respuesta de crear: no se crea otro y se recupera', async () => {
+  const servidor = servidorFalso()
+  let creados = 0
+  servidor.respuestas.crear = (d, filas) => { creados++; filas.set(UUID(1), cobroAjeno(1, { estado: 'pendiente', dispositivo: d.dispositivo, monto: 6000, venta: { items: d.items, ajuste: d.ajuste, cliente: d.cliente, pagos: d.pagos } })); return 'red' }
+  const app = await abrir({ servidor })
+  app.run(CARRITO())
+  await app.run('mpCobrarAuto()')
+  assert.equal(pend(app).id, UUID(1))
+  await app.run('mp.tick()')
+  assert.equal(creados, 1)
+  app.cerrar()
+})
+
+test('409 con un cobro: se muestra ese cobro y no se ofrece reintentar', async () => {
+  const servidor = servidorFalso()
+  const ajeno = cobroAjeno(7, { estado: 'pendiente' })
+  servidor.respuestas.crear = (_d, filas) => { filas.set(ajeno.id, ajeno); return { status: 409, cuerpo: { cobro: ajeno, error: 'Ya hay un cobro pendiente en esa cuenta por esa vía.' } } }
+  const app = await abrir({ servidor })
+  app.run(CARRITO())
+  await app.run('mpCobrarAuto()')
+  const d = app.html('#dlg')
+  assert.match(d, /Ya hay un cobro pendiente/)
+  assert.match(d, /Otro/)
+  assert.ok(d.includes(app.run('fmt(3000)')))
+  assert.match(d, />Verificar</)
+  assert.match(d, />Cancelar cobro</)
+  assert.doesNotMatch(d, /Reintentar|Cobrar igual|Es esta venta/)
+  manejadoresValidos(app, d)
+  assert.equal(app.run('cart.length'), 1)
+  app.cerrar()
+})
+
+test('antes de crear: un pagado sin registrar de la misma cuenta y vía frena hasta confirmar que es otra venta', async () => {
+  const app = await abrir({ servidor: servidorFalso({ cobros: [cobroAjeno(9)] }) })
+  app.run(CARRITO())
+  await app.run('mpCobrarAuto()')
+  assert.deepEqual(crearon(app), [])
+  const d = app.html('#dlg')
+  assert.match(d, /sin registrar/)
+  assert.match(d, />Registrar acá</)
+  assert.match(d, />Es otra venta: cobrar igual</)
+  manejadoresValidos(app, d)
+  await app.run('mpOtraVenta()')
+  assert.equal(crearon(app).length, 1)
+  app.cerrar()
+})
+
+test('si el cobro que frena es esta misma venta, se adopta: registra una vez y el ticket queda vacío', async () => {
+  const mismo = cobroAjeno(9, {
+    dispositivo: DISP, monto: 6000, tardio: true,
+    venta: { items: [{ productId: 'uni', name: 'Pipeta · Unidad', precio: 3000, cantidad: 2 }], ajuste: 0, cliente: 'Luna', pagos: [{ metodo: 'qr', monto: 6000, auto: true, cuenta: 'b' }] },
+  })
+  const app = await abrir({ servidor: servidorFalso({ cobros: [mismo] }) })
+  app.run(CARRITO())
+  await app.run('mpCobrarAuto()')
+  assert.match(app.html('#dlg'), /Es esta venta/)
+  await app.run(`mpAdoptar('${UUID(9)}')`)
+  assert.equal(app.run('cart.length'), 0)
+  assert.deepEqual(crearon(app), [])
+  // llegó tarde (no se registra solo), pero la persona tocó "registrarla"
+  assert.equal(app.run('S.movements.length'), 1)
+  assert.deepEqual(stock(app), { uni: 3, x: 1 })
+  app.cerrar()
+})
+
+// ---------------------------------------------------------------------------
+// Avisos de plata y cobros por registrar
+// ---------------------------------------------------------------------------
+test('aviso de plata: fijo y visible en todas las pantallas, con Verificar, Cancelar y descarte confirmado', async () => {
+  let si = false
+  const servidor = servidorFalso()
+  const app = await enEspera({ servidor, confirmar: () => si })
+  servidor.respuestas.cancelar = (b, filas) => { const c = filas.get(b.id); c.estado = 'cancelado'; return { status: 200, cuerpo: { cobro: c, aviso: VIVA } } }
+  await app.run('mp.cancelar()')
+  for (const v of ['caja', 'vender', 'stock']) {
+    app.run(`view = '${v}'; render()`)
+    assert.ok(barra(app).includes(VIVA), v)
+  }
+  assert.match(barra(app), /monob hi/)
+  assert.match(barra(app), /mp\.verificarCobro/)
+  assert.match(barra(app), /mp\.cancelarCobro/)
+  manejadoresValidos(app, barra(app))
+  app.run(`mpDescartarAviso('${UUID(1)}')`)
+  assert.match(app.confirms.at(-1), /todavía podría pagar/)
+  assert.ok(barra(app).includes(VIVA))
+  si = true
+  app.run(`mpDescartarAviso('${UUID(1)}')`)
+  assert.ok(!barra(app).includes(VIVA))
+  app.cerrar()
+})
+
+test('por registrar: "Registrar acá" y "Descartar"; sin "Descartar" si es sin verificar; descartar se confirma', async () => {
+  let si = false
+  const servidor = servidorFalso({ cobros: [cobroAjeno(3), cobroAjeno(4, { estado: 'cancelado', sin_verificar: true, acreditado_en: null })] })
+  const app = await abrir({ servidor, confirmar: () => si })
+  const html = barra(app)
+  assert.equal([...html.matchAll(/>Registrar acá</g)].length, 2)
+  assert.equal([...html.matchAll(/>Descartar</g)].length, 1)
+  assert.ok(html.includes(`mpDescartar('${UUID(3)}')`))
+  manejadoresValidos(app, html)
+  await app.run(`mpDescartar('${UUID(3)}')`)
+  assert.match(app.confirms.at(-1), /devolución se hace en Mercado Pago/)
+  assert.ok(!acciones(app).includes('descartar'))
+  si = true
+  await app.run(`mpDescartar('${UUID(3)}')`)
+  assert.ok(acciones(app).includes('descartar'))
+  assert.ok(!barra(app).includes(UUID(3)))
+  await app.run(`mpRegistrarAca('${UUID(4)}')`)
+  assert.equal(app.run('S.movements.length'), 1)
+  assert.deepEqual(app.cobros.llamadas.find((b) => b.accion === 'tomar').forzar, true)
+  assert.match(barra(app), /registrada sin verificar/i)
+  app.cerrar()
+})
+
+test('por registrar: con un pedido en curso el botón queda deshabilitado', async () => {
+  const servidor = servidorFalso({ cobros: [cobroAjeno(3)] })
+  const app = await abrir({ servidor })
+  app.cobros.colgar = (b) => b.accion === 'tomar'
+  app.run(`mpRegistrarAca('${UUID(3)}')`)
+  await hasta(() => acciones(app).includes('tomar'))
+  assert.match(barra(app), new RegExp(`mpRegistrarAca\\('${UUID(3)}'\\)" disabled`))
+  app.cerrar()
+})
+
+test('revisar: advierte que puede descontar dos veces y solo la nueva confirmación manda la marca revisada', async () => {
+  const servidor = servidorFalso({ cobros: [cobroAjeno(3)] })
+  const app = await abrir({ servidor })
+  const vieja = Date.now() - 20 * 60 * 1000
+  app.disco.datos.set('mp:' + UUID(3), { ts: vieja })
+  await app.run(`mpRegistrarAca('${UUID(3)}')`)
+  const d = app.html('#dlg')
+  assert.match(d, /descontar el stock dos veces/)
+  assert.match(d, /en parte/)
+  assert.match(d, /otras pestañas/)
+  assert.match(d, /stock y las ventas/)
+  assert.match(d, /mpConfirmarRevisado\(/)
+  manejadoresValidos(app, d)
+  assert.equal(app.run('S.movements.length'), 0)
+  // mientras la persona mira, otra pestaña registra: su confirmación ya no vale
+  app.disco.datos.set('mp:' + UUID(3), { ts: vieja + 1 })
+  await app.run('mpConfirmarRevisado()')
+  assert.equal(app.run('S.movements.length'), 0)
+  assert.match(app.html('#dlg'), /descontar el stock dos veces/, 'vuelve a pedir que se revise')
+  await app.run('mp.tick()')
+  assert.equal(app.run('S.movements.length'), 0, 'la marca nueva no se manda sola')
+  await app.run('mpConfirmarRevisado()')
+  assert.equal(app.run('S.movements.length'), 1)
+  assert.deepEqual(stock(app), { uni: 4, x: 1 })
+  await app.run('mpConfirmarRevisado()')
+  assert.equal(app.run('S.movements.length'), 1)
+  app.cerrar()
+})
+
+// ---------------------------------------------------------------------------
+// Ventas registradas
+// ---------------------------------------------------------------------------
+async function conVentaVerificada(opciones = {}) {
+  const app = await enEspera(opciones)
+  app.servidor.pagar(UUID(1))
+  await app.run('mp.tick()')
+  assert.equal(app.run('S.movements[0].verified'), true)
+  return app
+}
+
+test('venta verificada automáticamente: sin "Editar" ni destildar, tampoco llamando a las funciones', async () => {
+  const app = await conVentaVerificada()
+  const html = app.run('movTable(S.movements)')
+  assert.doesNotMatch(html, /editarVenta|toggleVerified/)
+  assert.match(html, /✓ Verificado/)
+  assert.match(html, /anular\(/)
+  app.run('toggleVerified(S.movements[0].id)')
+  assert.equal(app.run('S.movements[0].verified'), true)
+  app.run('editarVenta(S.movements[0].id)')
+  assert.equal(app.run('editing'), null)
+  assert.equal(app.run('cart.length'), 0)
+  app.cerrar()
+})
+
+test('si una venta se verifica sola mientras se la está editando, no se guardan los cambios', async () => {
+  const app = await enEspera()
+  await app.run('mpRegistrarSinVerificar()')
+  app.run('editarVenta(S.movements[0].id); cart[0].qty = 1;')
+  app.run('S.movements[0].verified = true; cobrar()')
+  assert.equal(app.run('S.movements.filter(m => !m.voided).length'), 1)
+  assert.deepEqual(stock(app), { uni: 3, x: 1 })
+  assert.match(app.avisos.at(-1), /no se puede editar/i)
+  app.cerrar()
+})
+
+test('venta sin verificar de un cobro: se puede verificar a mano, avisando que después no se destilda', async () => {
+  let si = true
+  const app = await enEspera({ confirmar: () => si })
+  await app.run('mpRegistrarSinVerificar()')
+  assert.match(app.run('movTable(S.movements)'), /toggleVerified/)
+  assert.match(app.run('movTable(S.movements)'), /editarVenta/)
+  si = false
+  app.run('toggleVerified(S.movements[0].id)')
+  assert.equal(app.run('S.movements[0].verified'), false)
+  assert.match(app.confirms.at(-1), /no se puede destildar ni editar/)
+  app.cerrar()
+})
+
+test('anular una venta con mpCobro avisa que no devuelve la plata; las demás como hoy', async () => {
+  const app = await conVentaVerificada()
+  app.run('anular(S.movements[0].id)')
+  assert.match(app.confirms.at(-1), /Anular no devuelve la plata\. La devolución se hace desde Mercado Pago\./)
+  app.run(CARRITO('efectivo') + 'cobrar(); anular(S.movements[1].id)')
+  assert.equal(app.confirms.at(-1), '¿Anular esta venta completa? Se devuelve el stock.')
+  app.cerrar()
+})
+
+// ---------------------------------------------------------------------------
+// Cierre
+// ---------------------------------------------------------------------------
+const abrioCierre = (app) => app.run('dlg.open') && /Efectivo contado/.test(app.html('#dlg'))
+
+test('cierre sin cuentas conectadas: igual que hoy, sin esperas ni consultas', async () => {
+  const app = await abrir({ servidor: servidorFalso({ estado: cuentas() }) })
+  const n = acciones(app).length
+  app.run('cerrarDlg()')
+  assert.ok(abrioCierre(app), 'se abre en el momento')
+  assert.equal(acciones(app).length, n)
+  app.run('cerrarCaja()')
+  assert.ok(app.run('S.sessions[0].closedAt'))
+  assert.deepEqual(app.confirms, [])
+  app.cerrar()
+})
+
+test('cierre: con un cobro pendiente en este dispositivo no se puede', async () => {
+  const app = await enEspera()
+  await app.run('cerrarDlg()')
+  assert.match(app.avisos.at(-1), /pendiente en este dispositivo/)
+  assert.ok(!abrioCierre(app))
+  app.navegador.onLine = false
+  await app.run('cerrarDlg()')
+  assert.ok(!abrioCierre(app))
+  app.cerrar()
+})
+
+test('cierre: un pendiente en otro dispositivo bloquea con internet, también al confirmar', async () => {
+  const servidor = servidorFalso({ cobros: [cobroAjeno(5, { estado: 'pendiente' })] })
+  const app = await abrir({ servidor })
+  await app.run('cerrarDlg()')
+  assert.match(app.avisos.at(-1), /otro dispositivo/)
+  assert.ok(!abrioCierre(app))
+  servidor.falso.filas.clear()
+  await app.run('cerrarDlg()')
+  assert.ok(abrioCierre(app))
+  servidor.falso.filas.set(UUID(5), cobroAjeno(5, { estado: 'pendiente' }))
+  await app.run('cerrarCaja()')
+  assert.match(app.avisos.at(-1), /otro dispositivo/)
+  assert.equal(app.run('S.sessions[0].closedAt'), undefined)
+  servidor.falso.filas.clear()
+  await app.run('cerrarCaja()')
+  assert.ok(app.run('S.sessions[0].closedAt'))
+  app.cerrar()
+})
+
+test('cierre: sin poder consultar o sin internet se avisa y se permite', async () => {
+  let si = false
+  const servidor = servidorFalso()
+  const app = await abrir({ servidor, confirmar: () => si })
+  servidor.listarFalla = true
+  await app.run('cerrarDlg()')
+  assert.match(app.confirms.at(-1), /No se pudo consultar/)
+  assert.ok(!abrioCierre(app))
+  si = true
+  await app.run('cerrarDlg()')
+  assert.ok(abrioCierre(app))
+  app.run('closeModal()')
+  app.navegador.onLine = false
+  await app.run('cerrarDlg()')
+  assert.match(app.confirms.at(-1), /Sin internet/)
+  assert.ok(abrioCierre(app))
+  await app.run('cerrarCaja()')
+  assert.ok(app.run('S.sessions[0].closedAt'))
+  app.cerrar()
+})
+
+test('cierre: un cobro pagado sin registrar de esa caja se avisa antes', async () => {
+  let si = false
+  const app = await abrir({ servidor: servidorFalso({ cobros: [cobroAjeno(3)] }), confirmar: () => si })
+  await app.run('cerrarDlg()')
+  assert.match(app.confirms.at(-1), /sin registrar/)
+  assert.ok(!abrioCierre(app))
+  si = true
+  await app.run('cerrarDlg()')
+  assert.ok(abrioCierre(app))
+  app.cerrar()
+})
+
+// ---------------------------------------------------------------------------
+// Configuración
+// ---------------------------------------------------------------------------
+const verConfig = (app) => { app.run(`ganUnlocked = true; view = 'config'; render()`); return app.html('#app') }
+
+test('configuración: conectar pide la url a mp-conectar y navega solo a Mercado Pago', async () => {
+  const servidor = servidorFalso()
+  let url = 'https://auth.mercadopago.com/authorization?x=1'
+  servidor.respuestas['mp-conectar'] = () => ({ status: 200, cuerpo: { url } })
+  const app = await abrir({ servidor })
+  const html = verConfig(app)
+  assert.match(html, /Conectar con Mercado Pago/)
+  assert.match(html, /Reconectar/)
+  assert.match(html, /Desconectar/)
+  assert.match(html, /Mostrador/)
+  manejadoresValidos(app, html)
+  await app.run(`mpConectar('a')`)
+  assert.equal(app.run('location.href'), url)
+  assert.deepEqual(app.cobros.otras.find((x) => x.nombre === 'mp-conectar'), { nombre: 'mp-conectar', cuenta: 'a' })
+  url = 'https://otro-sitio.test/'
+  app.run(`location.href = 'http://caja.test/caja/'`)
+  await app.run(`mpConectar('a')`)
+  assert.equal(app.run('location.href'), 'http://caja.test/caja/')
+  app.cerrar()
+})
+
+test('configuración: una cuenta que pide reconectar deja volver a probar y reconectar', async () => {
+  const app = await abrir({ servidor: servidorFalso({ estado: cuentas({ b: { ...LISTA_B, reconectar: true } }) }) })
+  const html = verConfig(app)
+  assert.match(html, /volver a conectar/i)
+  assert.match(html, />Reconectar</)
+  assert.match(html, />Probar de nuevo</)
+  assert.match(html, /mpCajas\('b'\)/)
+  assert.match(html, /mpTerminales\('b'\)/)
+  manejadoresValidos(app, html)
+  app.cerrar()
+})
+
+test('configuración: desconectar avisa que el modo del posnet no cambia', async () => {
+  let si = false
+  const servidor = servidorFalso()
+  servidor.respuestas.desconectar = () => ({ status: 200, cuerpo: { ok: true } })
+  const app = await abrir({ servidor, confirmar: () => si })
+  await app.run(`mpDesconectar('b')`)
+  assert.match(app.confirms.at(-1), /modo del posnet no cambia/)
+  assert.ok(!app.cobros.otras.some((x) => x.accion === 'desconectar'))
+  si = true
+  await app.run(`mpDesconectar('b')`)
+  assert.ok(app.cobros.otras.some((x) => x.accion === 'desconectar' && x.cuenta === 'b'))
+  app.cerrar()
+})
+
+test('configuración: una cuenta conectada no se puede quitar, ni sin internet', async () => {
+  const app = await abrir()
+  app.run(`saveSettings({accounts:['MP Nadia','MP Guido']})`)
+  app.run('removeAccount()')
+  assert.match(app.avisos.at(-1), /conectada con Mercado Pago/)
+  assert.equal(app.run('getSet().accounts.length'), 2)
+  app.navegador.onLine = false
+  app.servidor.respuestas.estado = () => 'red'
+  await app.run('mp.cargarEstado()')
+  app.run('removeAccount()')
+  assert.equal(app.run('getSet().accounts.length'), 2)
+  app.cerrar()
+})
+
+test('caja QR: listar, advertir antes de elegir una existente, y crear', async () => {
+  let si = false
+  const servidor = servidorFalso()
+  servidor.respuestas.listar_cajas = () => ({ status: 200, cuerpo: { cajas: [{ externalPosId: 'CAJA1', nombre: 'La del cartel', qrImagen: null, elegida: false }] } })
+  servidor.respuestas.elegir_caja = () => ({ status: 200, cuerpo: { ok: true, pos: { nombre: 'La del cartel', qrImagen: null } } })
+  servidor.respuestas.crear_caja = () => ({ status: 502, cuerpo: { error: 'Mercado Pago no creó la sucursal.' } })
+  const app = await abrir({ servidor, confirmar: () => si })
+  await app.run(`mpCajas('b')`)
+  const d = app.html('#dlg')
+  assert.match(d, /La del cartel/)
+  assert.match(d, /QR impreso del mostrador/)
+  for (const campo of ['nombre', 'calle', 'numero', 'ciudad', 'provincia', 'latitud', 'longitud']) assert.ok(d.includes(`id="mpc-${campo}"`), campo)
+  manejadoresValidos(app, d)
+  await app.run('mpElegirCaja(0)')
+  assert.match(app.confirms.at(-1), /QR impreso del mostrador.*puede aparecerle a quien escanee ese cartel/s)
+  assert.ok(!app.cobros.otras.some((x) => x.accion === 'elegir_caja'))
+  si = true
+  await app.run('mpElegirCaja(0)')
+  assert.equal(app.cobros.otras.find((x) => x.accion === 'elegir_caja').external_pos_id, 'CAJA1')
+  await app.run(`mpCajas('b')`)
+  app.el('#mpc-latitud').value = '-34,6'
+  app.el('#mpc-nombre').value = 'Vet'
+  await app.run('mpCrearCaja()')
+  const pedido = app.cobros.otras.find((x) => x.accion === 'crear_caja')
+  assert.equal(pedido.crear.latitud, '-34.6')
+  assert.equal(pedido.crear.nombre, 'Vet')
+  assert.match(app.el('#mpmsg').textContent, /no creó la sucursal/)
+  app.cerrar()
+})
+
+test('posnet: solo el que ya está en PDV se puede usar; la app no cambia modos ni ofrece STANDALONE', async () => {
+  const servidor = servidorFalso()
+  servidor.respuestas.listar_terminales = () => ({ status: 200, cuerpo: { terminales: [{ id: 'T-PDV', modo: 'PDV', elegida: false }, { id: 'T-STAND', modo: 'STANDALONE', elegida: false }, { id: 'T-OTRO', modo: 'SELF_SERVICE', elegida: false }] } })
+  servidor.respuestas.modo_terminal = () => ({ status: 200, cuerpo: { ok: true, terminalId: 'T-PDV' } })
+  const app = await abrir({ servidor })
+  await app.run(`mpTerminales('b')`)
+  const d = app.html('#dlg')
+  assert.equal([...d.matchAll(/Usar este posnet/g)].length, 1)
+  assert.match(d, /no pasa un posnet a modo PDV/)
+  assert.match(d, /todavía no se sabe cómo volverlo atrás/)
+  manejadoresValidos(app, d)
+  await app.run('mpUsarTerminal(1)')
+  await app.run('mpUsarTerminal(2)')
+  assert.ok(!app.cobros.otras.some((x) => x.accion === 'modo_terminal'))
+  await app.run('mpUsarTerminal(0)')
+  assert.deepEqual(app.cobros.otras.find((x) => x.accion === 'modo_terminal'), { nombre: 'mp-config', accion: 'modo_terminal', cuenta: 'b', terminal_id: 'T-PDV', modo: 'PDV' })
+  assert.doesNotMatch(scriptDeApp(HTML), /modo\s*:\s*'STANDALONE'/)
+  app.cerrar()
+})
+
+for (const [valor, texto] of [['ok', /quedó conectada/], ['error', /No se pudo conectar/]]) {
+  test(`al volver con ?mp=${valor} se avisa y se limpia la dirección`, async () => {
+    const app = await abrir({ buscar: `?mp=${valor}&x=1`, semilla: false })
+    assert.equal(app.avisos.filter((a) => texto.test(a)).length, 1)
+    assert.deepEqual(app.direcciones, ['/caja/?x=1'])
+    app.cerrar()
+  })
+}
+
+test('sin ?mp no se toca la dirección', async () => {
+  const app = await abrir({ semilla: false })
+  assert.deepEqual(app.direcciones, [])
+  app.cerrar()
+})

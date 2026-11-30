@@ -140,20 +140,28 @@ export function locksCompartidos() {
   }
 }
 
-// mp-cobros de mentira con las reglas de tomar y registrado.
+// mp-cobros de mentira con las reglas de tomar y registrado. Con
+// `responder(body, filas)` un test contesta lo que quiera ({ status, cuerpo },
+// 'red', o undefined para seguir con estas reglas). `funciones(nombre, body)`
+// contesta las demás funciones (mp-config, mp-conectar): sin eso, 404.
 export function cobrosFalsos(cobros = []) {
   const filas = new Map(cobros.map((c) => [c.id, structuredClone(c)]))
-  const llamadas = []
+  const llamadas = [], otras = []
   return {
-    filas, llamadas, colgar: null,
+    filas, llamadas, otras, colgar: null, responder: null, funciones: null,
     async invoke(nombre, { body }) {
-      llamadas.push(structuredClone(body))
+      if (nombre === 'mp-cobros') llamadas.push(structuredClone(body))
+      else otras.push({ nombre, ...structuredClone(body) })
       await new Promise((r) => setImmediate(r))
       if (this.colgar && this.colgar(body)) return new Promise(() => {})
       const respuesta = (status, cuerpo) => {
         const res = new Response(JSON.stringify(cuerpo), { status, headers: { 'Content-Type': 'application/json' } })
         return status < 300 ? { data: cuerpo, error: null, response: res } : { data: null, error: { name: 'FunctionsHttpError', context: res }, response: res }
       }
+      const aMano = nombre === 'mp-cobros' ? this.responder && await this.responder(structuredClone(body), filas)
+        : this.funciones && await this.funciones(nombre, structuredClone(body))
+      if (aMano === 'red') return { data: null, error: { name: 'FunctionsFetchError', context: new TypeError('Failed to fetch') } }
+      if (aMano) return respuesta(aMano.status, aMano.cuerpo)
       if (nombre !== 'mp-cobros') return respuesta(404, { message: 'Requested function was not found' })
       const c = filas.get(body.id)
       if (!c) return respuesta(404, { error: 'No se encontró ese cobro.' })
@@ -181,8 +189,9 @@ export function cobrosFalsos(cobros = []) {
 export async function abrirApp({
   host = 'localhost', html, disco = discoIdb(), local = almacen(), nube = nubeFalsa(), cobros = cobrosFalsos(),
   confirmar = () => true, conSesion = true, locks, online = true, crypto: cripto = globalThis.crypto, sinReglas = false,
-  sinIdb = false,
+  sinIdb = false, sinFlujo = false, buscar = '',
 } = {}) {
+  const escuchas = [], direcciones = []
   const avisos = [], toasts = [], confirms = [], errores = []
   const elementos = new Map()
   const el = (k) => { if (!elementos.has(k)) elementos.set(k, new Elemento()); return elementos.get(k) }
@@ -208,17 +217,20 @@ export async function abrirApp({
   }
   const timers = new Set()
   const ctx = vm.createContext({
-    document: documento, navigator: navegador, localStorage: local, location: { hostname: host },
+    document: documento, navigator: navegador, localStorage: local,
+    location: { hostname: host, pathname: '/caja/', search: buscar, hash: '', href: 'http://caja.test/caja/' + buscar },
+    history: { replaceState: (_a, _b, url) => { direcciones.push(url) } }, URL, URLSearchParams,
     indexedDB: sinIdb ? undefined : indexedDbFalsa(disco), IDBKeyRange, crypto: cripto, supabase,
     console: { log() {}, info() {}, warn() {}, error: (...a) => errores.push(a) },
     alert: (t) => avisos.push(t), confirm: (t) => { confirms.push(t); return confirmar(t) },
     setTimeout: (f, ms) => { const t = setTimeout(f, ms); t.unref(); timers.add(t); return t },
     clearTimeout: (t) => clearTimeout(t), setInterval: () => 0, clearInterval() {},
     AbortController, Response, structuredClone, TextEncoder, TextDecoder, Intl,
-    addEventListener() {}, removeEventListener() {}, scrollTo() {}, scrollY: 0,
+    addEventListener: (tipo, f) => { escuchas.push([tipo, f]) }, removeEventListener() {}, scrollTo() {}, scrollY: 0,
   })
   vm.runInContext('globalThis.window = globalThis; globalThis.self = globalThis', ctx)
   if (!sinReglas) vm.runInContext(leer('cobro-mp.js'), ctx, { filename: 'cobro-mp.js' })
+  if (!sinReglas && !sinFlujo) vm.runInContext(leer('cobro-flujo.js'), ctx, { filename: 'cobro-flujo.js' })
   vm.runInContext(scriptDeApp(html), ctx, { filename: 'index.html' })
   const run = (codigo) => vm.runInContext(codigo, ctx)
   const esperar = async (cond, ms = 3000) => {
@@ -230,7 +242,8 @@ export async function abrirApp({
   }
   await esperar(conSesion && online ? 'syncedOnce && !syncing' : 'true')
   return {
-    ctx, run, esperar, avisos, toasts, confirms, errores, disco, local, nube, cobros, navegador,
+    ctx, run, esperar, avisos, toasts, confirms, errores, disco, local, nube, cobros, navegador, escuchas, direcciones,
+    el, html: (selector) => el(selector).innerHTML,
     cerrar() { for (const t of timers) clearTimeout(t) },
   }
 }

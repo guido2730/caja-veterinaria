@@ -181,8 +181,17 @@ details{margin-bottom:12px}summary{cursor:pointer;color:var(--ac);font-weight:65
   td .d{padding:0 8px;min-height:30px;font-size:13px}
   td:first-child{font-size:13px}
 }
+/* cobro con Mercado Pago: avisos fijos arriba y la espera en lugar del ticket */
+#mpbar{max-width:1040px;margin:auto;padding:0 16px}
+#mpbar .monob{background:var(--card)}
+.pay .acts.mpacts{flex:1 1 100%;flex-wrap:wrap}.pay .mpacts .b{flex:1}
+@media (max-width:759px){.pay .mpacts button,.pay .mpacts .cancel{flex:1;width:auto;padding:0 12px}.pay .mpacts .b{flex:1 1 100%}}
+.vgrid.mpsolo{grid-template-columns:minmax(0,1fr);max-width:460px;margin:14px auto 0}
+.mpsolo .ticket{position:static}
+.mpqr{display:block;width:100%;max-width:240px;margin:16px auto 8px;border-radius:8px;background:#fff}
+.mpbtns{display:flex;flex-direction:column;gap:10px;margin-top:18px}.mpbtns button{min-height:48px}
 @media (prefers-reduced-motion:reduce){*{animation:none!important;transition:none!important}}
-@media print{header,main,nav{display:none}dialog{position:static;border:0;width:auto;max-height:none}.noprint{display:none}}
+@media print{header,main,nav,#mpbar{display:none}dialog{position:static;border:0;width:auto;max-height:none}.noprint{display:none}}
 </style>
 </head>
 <body>
@@ -199,6 +208,7 @@ details{margin-bottom:12px}summary{cursor:pointer;color:var(--ac);font-weight:65
   <span id="stat" class="mut"></span>
   <button id="themeBtn" class="themebtn" onclick="cycleTheme()"></button>
 </div></header>
+<div id="mpbar"></div>
 <main id="app"></main>
 <dialog id="dlg"></dialog>
 <dialog id="camdlg"></dialog>
@@ -206,6 +216,8 @@ details{margin-bottom:12px}summary{cursor:pointer;color:var(--ac);font-weight:65
 <script src="vendor/supabase-js-2.58.0.js"></script>
 <!-- Reglas del cobro con Mercado Pago y nombre de las tablas (sin pantallas ni red propia). -->
 <script src="cobro-mp.js"></script>
+<!-- Decisiones de las pantallas del cobro (la espera, los avisos y el cierre). -->
+<script src="cobro-flujo.js"></script>
 
 <script>
 /* ===== Capa de datos =====
@@ -546,7 +558,7 @@ async function login(){
   const { data, error } = await sb.auth.signInWithPassword({email:$('#le').value.trim(), password:$('#lp').value});
   if(error){ $('#lerr').textContent = 'Email o contraseña incorrectos.'; return; }
   user = data.user; localStorage.setItem('caja_user_email', user.email); noteAct();
-  render(); sync(true);
+  render(); sync(true); mpArrancar();
 }
 async function safeSignOut(){
   loggingOut = true; clearTimeout(syncTimer);
@@ -568,14 +580,16 @@ async function boot(){
   await refreshUser();
   if(sb){
     sb.auth.onAuthStateChange((ev, s) => { user = s ? s.user : null; });
-    window.addEventListener('online', async () => { await refreshUser(); if(user) sync(true); else render(); });
-    window.addEventListener('offline', () => setStatus('off'));
-    document.addEventListener('visibilitychange', () => { if(!document.hidden && user && Date.now() - lastPull > 10000) sync(true); });
+    window.addEventListener('online', async () => { await refreshUser(); if(user){ sync(true); mpArrancar(); } else render(); });
+    window.addEventListener('offline', () => { setStatus('off'); mpCambio(); });
+    document.addEventListener('visibilitychange', () => { if(!document.hidden && user && Date.now() - lastPull > 10000){ sync(true); mpArrancar(); } });
   }
   startIdle();
   render();
   loadFotos().then(() => { if(!dlg.open && (view==='stock' || view==='vender')) render(); });
   if(user) sync(true);
+  if(mp){ setInterval(() => { mp.tick().catch(e => console.error(e)); }, 3000); mpArrancar(); }
+  mpVuelta();
 }
 
 /* ===== Tema: automático (sigue al celu), claro u oscuro ===== */
@@ -600,11 +614,12 @@ function cycleTheme(){
 }
 
 /* ===== Navegación ===== */
-$('#nav').addEventListener('click', e => { const b = e.target.closest('button'); if(b){ view = b.dataset.v; render(); } });
+$('#nav').addEventListener('click', e => { const b = e.target.closest('button'); if(b){ view = b.dataset.v; render(); if(view==='config' && mp && !mp.estado()) mpArrancar(); } });
 function render(){
   if(!PROT.includes(view)) ganUnlocked = false;
   document.querySelectorAll('#nav button').forEach(b => b.classList.toggle('on', b.dataset.v === view));
   updateBar();
+  mpPintar();
   if(!hasAccess()){ vLogin(); return; }
   ({caja:vCaja, vender:vVender, stock:vStock, gan:vGan, hist:vHist, config:vConfig})[view]();
   const bn = monoBanner(); if(bn && $('#app')) $('#app').insertAdjacentHTML('afterbegin', bn);
@@ -746,7 +761,7 @@ function cuentasCard(){
     <p class="mut" style="margin-top:0">Para tarjeta (Point), transferencia y QR elegís en qué cuenta de Mercado Pago entró cada cobro.</p>
     <div class="row">${s.accounts.map((n, i) => `<div><label>Cuenta ${i + 1}</label><input class="accin" value="${esc(n)}" onchange="saveAccName(${i},this.value)"></div>`).join('')}</div>
     <div class="row" style="margin-top:12px"><div class="fit"><button class="s" onclick="addAccount()">+ Agregar cuenta</button></div>${s.accounts.length > 1 ? '<div class="fit"><button class="d" onclick="removeAccount()">Quitar la última</button></div>' : ''}</div>
-    <div class="field" style="margin-top:12px"><label>Cuenta que se propone al cobrar</label><select onchange="saveSettings({defaultAcc:this.value});render()">${aopts(defAcc())}</select></div></div>`;
+    <div class="field" style="margin-top:12px"><label>Cuenta que se propone al cobrar</label><select onchange="saveSettings({defaultAcc:this.value});render()">${aopts(defAcc())}</select></div>${mpCuentasHtml()}</div>`;
 }
 function addAccount(){
   const a = getSet().accounts.slice();
@@ -760,6 +775,7 @@ function removeAccount(){
   const s = getSet(), a = s.accounts.slice();
   if(a.length <= 1) return;
   const key = accKey(a.length - 1);
+  if(mpConectada(key)){ alert('"' + accLabel(key) + '" está conectada con Mercado Pago y no se puede quitar.'); return; }
   if(S.movements.some(m => m.account === key)){ alert('"' + accLabel(key) + '" tiene cobros registrados y no se puede quitar.'); return; }
   if(!confirm('¿Quitar "' + a[a.length - 1] + '"?')) return;
   a.pop();
@@ -768,6 +784,8 @@ function removeAccount(){
 const isPending = m => m.type==='ingreso' && m.method!=='efectivo' && !m.verified && !m.voided;
 function toggleVerified(id){
   const m = S.movements.find(x => x.id===id); if(!m) return;
+  if(mpVerificada(m)) return;   // la verificó Mercado Pago: no se destilda a mano
+  if(m.mpCobro && !confirm('Es la venta de un cobro de Mercado Pago. Si la marcás como verificada, después no se puede destildar ni editar. ¿Confirmar?')) return;
   m.verified = !m.verified; m.verifiedAt = m.verified ? new Date().toISOString() : null;
   persist('movements'); render();
 }
@@ -814,7 +832,9 @@ function closedList(){
 function openCaja(){ if(openSession()){ render(); return; } if(sb && user && !syncedOnce) return; S.sessions.push({id:uid(), openedAt:new Date().toISOString(), opening:num($('#op').value)}); persist('sessions'); render(); }
 
 let closingId = null;   // caja que se está cerrando: un segundo toque en "Confirmar cierre" no cierra otra
-function cerrarDlg(){
+// Con Mercado Pago de por medio, antes se revisan los cobros pendientes; sin eso, el cierre es el de siempre.
+function cerrarDlg(){ return mpEnCierre() ? mpAbrirCierre() : cerrarDlgYa(); }
+function cerrarDlgYa(){
   const s = openSession(), r = summary(s);
   closingId = s.id;
   modal(`<h2>Cerrar caja</h2><p>Efectivo esperado: <b>${fmt(r.expectedCash)}</b></p>
@@ -874,7 +894,8 @@ function diffInfo(){
   const d = r2(num($('#cnt').value) - summary(openSession()).expectedCash);
   $('#dinfo').innerHTML = d===0 ? 'Sin diferencia ✔' : `Diferencia: <b class="${d<0?'out':'in'}">${fmt(d)}</b> ${d<0?'(falta)':'(sobra)'}`;
 }
-function cerrarCaja(){
+function cerrarCaja(){ return mpEnCierre() ? mpConfirmarCierre() : cerrarCajaYa(); }
+function cerrarCajaYa(){
   const s = S.sessions.find(x => x.id===closingId && !x.closedAt); if(!s) return;
   const r = summary(s);
   const counted = num($('#cnt').value), diff = r2(counted - r.expectedCash), note = $('#cnote').value.trim();
@@ -971,13 +992,13 @@ function movTable(ms){
   return `<table><tr><th>Hora</th><th>Detalle</th><th class="r">Monto</th><th></th></tr>${ms.map(m => {
     const v = m.voided ? 'void' : '';
     const medio = `<span class="tag">${ML(m.method)}${m.account ? ' · ' + esc(accLabel(m.account)) : ''}</span>`;
-    const ver = isPending(m) || (m.type==='ingreso' && m.method!=='efectivo' && m.verified && !m.voided)
+    const ver = mpVerificada(m) ? ' <span class="tag" style="white-space:normal">✓ Verificado · Mercado Pago</span>' : isPending(m) || (m.type==='ingreso' && m.method!=='efectivo' && m.verified && !m.voided)
       ? ` <button class="s chk${m.verified?' ok':''}" onclick="toggleVerified('${m.id}')">${m.verified ? '✓ Verificado' : 'Verificar'}</button>` : '';
     return `<tr><td class="${v}">${fdt(m.ts)}</td>
     <td class="${v}">${esc(m.concept)}${m.who ? ` <span class="mut">· ${esc(m.who)}</span>` : ''}${m.items && m.items.length ? `<div class="mut" style="font-size:12px">${m.items.map(i => `${i.qty}× ${esc(i.name)}`).join(', ')}</div>` : ''}
       <div style="margin-top:6px">${m.edited ? '<span class="tag">Editada</span> ' : ''}${m.type==='retiro' ? '<span class="tag">Retiro</span> ' : m.type==='aporte' ? '<span class="tag">Efectivo agregado</span> ' : ''}${m.offBox ? '<span class="tag">Fuera de caja</span> ' : ''}${medio}${m.voided ? '' : ver}</div></td>
     <td class="r ${m.voided ? 'void' : m.type==='ingreso' ? 'in' : (m.type==='retiro' || m.type==='aporte') ? 'mut' : 'out'}">${m.type==='ingreso' || m.type==='aporte' ? '+' : '−'}${fmt(m.amount)}</td>
-    <td class="r">${m.voided ? `<span class="mut">${m.voidedByEdit ? 'reemplazada' : 'anulado'}</span>` : (cur && m.sessionId===cur.id ? `${m.saleId && m.items && m.items.length ? `<button class="s" onclick="editarVenta('${m.id}')">Editar</button> ` : ''}${m.type==='egreso' && m.method==='efectivo' ? `<button class="s" onclick="toggleOffBox('${m.id}')">${m.offBox ? 'Volver a caja' : 'Fuera de caja'}</button> ` : ''}<button class="d" onclick="anular('${m.id}')">Anular</button>` : '')}</td></tr>`;
+    <td class="r">${m.voided ? `<span class="mut">${m.voidedByEdit ? 'reemplazada' : 'anulado'}</span>` : (cur && m.sessionId===cur.id ? `${m.saleId && m.items && m.items.length && !mpVentaFija(m) ? `<button class="s" onclick="editarVenta('${m.id}')">Editar</button> ` : ''}${m.type==='egreso' && m.method==='efectivo' ? `<button class="s" onclick="toggleOffBox('${m.id}')">${m.offBox ? 'Volver a caja' : 'Fuera de caja'}</button> ` : ''}<button class="d" onclick="anular('${m.id}')">Anular</button>` : '')}</td></tr>`;
   }).join('')}</table>`;
 }
 // Editar una venta: se vuelve a cargar en Vender; al guardar reemplaza a la original (que queda como "reemplazada").
@@ -985,6 +1006,8 @@ function editarVenta(id){
   const m = S.movements.find(x => x.id===id), cur = openSession();
   if(!m || m.voided || !m.saleId) return;
   if(!cur || m.sessionId!==cur.id){ alert('Solo se pueden editar ventas de la caja abierta.'); return; }
+  if(mpVentaFija(m)){ alert('Esta venta se verificó sola con Mercado Pago: no se puede editar. Se puede anular.'); return; }
+  if(mpModoVender()==='espera'){ alert('Hay un cobro en espera. Terminalo o cancelalo antes de editar una venta.'); return; }
   if(cart.length && !confirm('Hay una venta sin cobrar. ¿Descartarla para editar esta?')) return;
   const group = S.movements.filter(x => x.saleId===m.saleId && !x.voided), head = group.find(x => x.items && x.items.length) || m;
   const a = /\(([+-]?\d+(?:[.,]\d+)?)%\)/.exec(head.concept || '');
@@ -1003,14 +1026,18 @@ function cancelEdit(){
 }
 function anular(id){
   const m = S.movements.find(x => x.id===id); if(!m) return;
-  if(!confirm(m.saleId ? '¿Anular esta venta completa? Se devuelve el stock.' : '¿Anular este movimiento?')) return;
   const group = m.saleId ? S.movements.filter(x => x.saleId===m.saleId) : [m];
+  const devolucion = group.some(x => x.mpCobro) ? '\n\nAnular no devuelve la plata. La devolución se hace desde Mercado Pago.' : '';
+  if(!confirm((m.saleId ? '¿Anular esta venta completa? Se devuelve el stock.' : '¿Anular este movimiento?') + devolucion)) return;
   group.forEach(x => { x.voided = true; (x.items||[]).forEach(i => { if(i.productId){ const p = S.products.find(q => q.id===i.productId); if(p) p.stock += i.qty; } }); });
   persist('movements'); persist('products'); render();
 }
 
 /* ===== VENDER ===== */
 function vVender(){
+  // Un cobro en espera reemplaza al ticket (aunque la caja figure cerrada).
+  mpModo = mpModoVender();
+  if(mpModo==='espera'){ mpUltimaEspera = ''; mpPintarEspera(); return; }
   if(!openSession()){
     $('#app').innerHTML = `<div class="card"><h2>Caja cerrada</h2><p class="mut">Abrí la caja para registrar ventas.</p><button class="b" onclick="view='caja';render()">Ir a Caja</button></div>`;
     return;
@@ -1100,7 +1127,7 @@ window.addEventListener('keydown', e => {
   if(e.ctrlKey || e.metaKey || e.altKey) return;
   const t = e.target, tag = t && t.tagName;
   if(tag==='INPUT' || tag==='TEXTAREA' || tag==='SELECT' || (t && t.isContentEditable)) { scanBuf = ''; return; }
-  if(view==='stock' || dlg.open || !hasAccess() || !openSession()) { scanBuf = ''; return; }
+  if(view==='stock' || dlg.open || !hasAccess() || !openSession() || mpModoVender()==='espera') { scanBuf = ''; return; }
   const now = Date.now();
   if(e.key==='Enter' || e.key==='Tab'){
     const code = scanBuf; scanBuf = '';
@@ -1153,8 +1180,12 @@ function totals(){ const sub = cart.reduce((a,l)=>a+l.price*l.qty,0); return { s
 function drawCart(){
   const box = $('#cartBox'), first = cart.length>0 && !drawCart.had;
   drawCart.had = cart.length>0;
-  const {sub,total} = totals();
+  let {sub,total} = totals();
   const rest = pay.slice(1).reduce((a,p)=>a+p.amount,0);
+  // Cobro con Mercado Pago: si se puede, el importe es el del cobro (en centavos). null = el ticket de siempre.
+  const auto = mpOfrece();
+  mpFirma = mpFirmaDe(auto);
+  if(auto && !auto.venta.error) total = auto.venta.total;
   $('#cartBox').innerHTML = `<h2>${editing ? 'Editando venta' : 'Venta actual'}</h2>` + (editing ? `<div class="row" style="align-items:center;margin-bottom:10px"><div class="mut" style="font-size:13px">Hecha a las ${new Date(editing.ts).toLocaleTimeString('es-AR',{hour:'2-digit',minute:'2-digit'})}. Al guardar reemplaza a la original.</div><div class="fit"><button class="s" onclick="cancelEdit()">Cancelar edición</button></div></div>` : '') + (cart.length ? `<div class="lines">${cart.map((l,i)=>`<div class="line"><div class="ln"><span>${esc(l.name)} ${l.productId?'':'<span class="tag">servicio</span>'}</span><span class="sub">${fmt(l.price*l.qty)}</span></div>
     <div class="lc"><input inputmode="decimal" aria-label="Precio" value="${l.price}" onchange="cart[${i}].price=num(this.value);drawCart()">
     <span class="qty"><button class="i" onclick="qty(${i},-1)">−</button><b>${l.qty}</b><button class="i" onclick="qty(${i},1)">+</button></span>
@@ -1168,9 +1199,9 @@ function drawCart(){
       ${p.method!=='efectivo' ? `<div><select aria-label="Cuenta de cobro" onchange="pay[${i}].account=this.value">${aopts(p.account||defAcc())}</select></div>` : ''}
       <div>${i===0?`<input disabled value="${fmt(total-rest)}">`:`<input inputmode="decimal" value="${p.amount||''}" placeholder="Monto" onchange="pay[${i}].amount=num(this.value);drawCart()">`}</div>
       ${i?`<div class="fit"><button class="d" onclick="pay.splice(${i},1);drawCart()">✕</button></div>`:''}</div>`).join('')}
-    <button class="s" onclick="pay.push({method:'tarjeta',amount:0});drawCart()">+ Dividir pago</button></div>
+    <button class="s" onclick="pay.push({method:'tarjeta',amount:0});drawCart()">+ Dividir pago</button></div>${auto ? mpAutoHtml(auto) : ''}
     <div class="pay"><div><div class="total">${fmt(total)}</div>${adj?`<div class="mut">Subtotal ${fmt(sub)} · ajuste ${adj>0?'+':''}${adj}%</div>`:''}</div>
-    <div class="fit acts"><button class="s cancel" onclick="cancelSale()">Cancelar</button><button class="b" onclick="cobrar()">${editing ? 'Guardar cambios' : 'Cobrar'}</button></div></div>` : '<div class="empty">Escaneá un producto o agregá un servicio</div>');
+    <div class="fit acts${auto ? ' mpacts' : ''}"><button class="s cancel" onclick="cancelSale()">Cancelar</button>${auto ? mpBotonesHtml(auto) : `<button class="b" onclick="cobrar()">${editing ? 'Guardar cambios' : 'Cobrar'}</button>`}</div></div>` : '<div class="empty">Escaneá un producto o agregá un servicio</div>');
   if(first){ box.classList.remove('print'); void box.offsetWidth; box.classList.add('print'); }
 }
 function autoOpen(p, need, opened){
@@ -1209,6 +1240,10 @@ function descontarStock(lines, seguir, log){
 }
 function cobrar(){
   if(!cart.length) return;
+  // pudo verificarse sola mientras se la editaba: un total ya cobrado no cambia
+  if(editing && S.movements.some(x => x.saleId===editing.saleId && !x.voided && mpVerificada(x))){
+    alert('Esa venta se verificó con Mercado Pago mientras la editabas: no se puede editar. Se descartan los cambios.'); cancelEdit(); return;
+  }
   const {total} = totals();
   const extra = pay.slice(1).filter(p => p.amount>0);
   const first = r2(total - extra.reduce((a,p)=>a+p.amount,0));
@@ -2087,12 +2122,14 @@ function exportCsv(){
 }
 
 /* ===== COBRO CON MERCADO PAGO =====
-   Base para cobrar con QR o posnet: las reglas están en cobro-mp.js y acá se conectan con los datos de la app. Nada de esto corre
-   solo ni al abrir: sin cobros de Mercado Pago la caja funciona como siempre. */
+   Cobrar con QR o posnet. Las reglas están en cobro-mp.js y las decisiones de las pantallas en cobro-flujo.js; acá se conectan con
+   los datos de la app y se dibuja. Sin cuentas conectadas, sin internet o sin las funciones instaladas la caja funciona como
+   siempre, y si algo de esto falla igual se puede cobrar a mano. */
 // Identificador de este dispositivo para el servidor (el que creó el cobro es el que lo registra). Lo comparten sus pestañas.
 const mpDispositivo = () => CobroMP.dispositivo(localStorage, window.crypto);
-// Única llamada a la función mp-cobros: devuelve { status, cuerpo } (también con 4xx/5xx) o { red: true } si no hubo respuesta.
-const mpCobros = (accion, datos) => CobroMP.invocar(sb && sb.functions ? (n, o) => sb.functions.invoke(n, o) : null, 'mp-cobros', Object.assign({accion}, datos));
+// Única llamada a las funciones: devuelve { status, cuerpo } (también con 4xx/5xx) o { red: true } si no hubo respuesta.
+const mpFuncion = (nombre, cuerpo) => CobroMP.invocar(sb && sb.functions ? (n, o) => sb.functions.invoke(n, o) : null, nombre, cuerpo);
+const mpCobros = (accion, datos) => mpFuncion('mp-cobros', Object.assign({accion}, datos));
 /* Sincroniza (sube y baja) y espera a que termine. sync() no espera a una sincronización que ya está en curso: acá se espera a que
    termine y se hace otra completa, así lo bajado es posterior al pedido. true solo si todo salió bien. */
 async function syncEspera(){
@@ -2132,6 +2169,440 @@ function registrarCobro(cobro, opts){
     locks: navigator.locks,
   });
   return mpMotor.registrar(cobro, opts);
+}
+
+/* --- conexión con las pantallas --- */
+const mpCopia = v => JSON.parse(JSON.stringify(v));
+const mpTicketActual = () => mpCopia({cart, pay, adj, who});
+// El cobro de un registrado sin verificar que después se pagó: la venta pasa a verificada, no se crea otra.
+function mpMarcarVerificada(cobroId, fecha){
+  const ms = S.movements.filter(m => m.mpCobro===cobroId && !m.voided && !m.verified);
+  ms.forEach(m => { m.verified = true; m.verifiedAt = fecha || new Date().toISOString(); });
+  if(ms.length) persist('movements');
+  return ms.length > 0;
+}
+let mp = null;
+try{
+  if(typeof CobroMP !== 'undefined' && typeof CobroFlujo !== 'undefined') mp = CobroFlujo.crearFlujo({
+    reglas: CobroMP,
+    servidor: mpCobros,
+    config: datos => mpFuncion('mp-config', datos),
+    registrar: registrarCobro,
+    movimientos: () => S.movements,
+    sesiones: () => S.sessions,
+    dispositivo: mpDispositivo,
+    almacen: localStorage,
+    online: () => navigator.onLine,
+    conSesion: () => !!user && !loggingOut,
+    ticket: {
+      vaciar(){ cart = []; pay = [{method:'efectivo', amount:0}]; adj = 0; who = ''; mpAuto = null; },
+      cargar(t){ if(cart.length || editing) return false; const c = mpCopia(t); cart = c.cart; pay = c.pay; adj = c.adj; who = c.who; return true; },
+      igual: t => !editing && JSON.stringify(mpTicketActual()) === JSON.stringify(t),
+    },
+    marcarVerificada: mpMarcarVerificada,
+    cambio: mpCambio,
+  });
+}catch(e){ console.error(e); }
+
+let mpArranque = null;
+// Al abrir, ingresar, volver a la app o recuperar internet: estado de las cuentas y cobros sin resolver.
+function mpArrancar(){
+  if(!mp || !user || !navigator.onLine) return mpArranque;
+  return mpArranque = (async () => { await mp.cargarEstado(); if(mp.estado()) await mp.refrescar(); await mp.tick(); })().catch(e => console.error(e));
+}
+// Vuelta de la autorización en Mercado Pago (?mp=ok|error).
+function mpVuelta(){
+  try{
+    const q = new URLSearchParams(location.search || ''), v = q.get('mp');
+    if(v!=='ok' && v!=='error') return;
+    q.delete('mp');
+    history.replaceState(null, '', location.pathname + (String(q) ? '?' + q : '') + location.hash);
+    alert(v==='ok' ? 'La cuenta quedó conectada con Mercado Pago. En Configuración → Cuentas de cobro elegí su caja QR o su posnet.'
+      : 'No se pudo conectar la cuenta con Mercado Pago. Probá de nuevo desde Configuración → Cuentas de cobro.');
+  }catch(e){ console.error(e); }
+}
+
+/* --- ventas --- */
+const mpVerificada = m => !!(m.mpCobro && m.verified);   // la verificó Mercado Pago: ni se edita ni se destilda
+const mpVentaFija = m => mpVerificada(m) || (!!m.saleId && S.movements.some(x => x.saleId===m.saleId && !x.voided && mpVerificada(x)));
+function mpConectada(k){ try{ return !!mp && mp.conectada(k); }catch(e){ return false; } }
+
+/* --- vender --- */
+let mpAuto = null, mpModo = 'venta', mpFirma = '', mpUltimaEspera = '', mpUltimoEstado = '';
+function mpModoVender(){ try{ return mp && mp.esperaVisible() ? 'espera' : 'venta'; }catch(e){ console.error(e); return 'venta'; } }
+// null si esta venta se cobra como siempre.
+function mpOfrece(){
+  try{
+    const s = openSession();
+    if(!mp || editing || !cart.length || !s) return null;
+    const opciones = mp.opciones(pay, defAcc());
+    if(!opciones.length) return null;
+    const o = opciones.find(x => x.i===mpAuto) || opciones[0];
+    const venta = CobroMP.ventaParaCobro({lineas:cart, ajuste:adj, cliente:who, pagos:pay, auto:o.i, via:o.via, cuentaPorDefecto:defAcc(), sesionId:s.id, dispositivo:mpDispositivo()});
+    return {opciones, o, venta};
+  }catch(e){ console.error(e); return null; }
+}
+const mpFirmaDe = a => a ? JSON.stringify([a.opciones, a.o]) : '';
+const mpViaTexto = via => via==='qr' ? 'QR' : 'Posnet';
+function mpElegirAuto(v){ mpAuto = +v; drawCart(); }
+function mpAutoHtml({opciones, o, venta}){
+  const texto = x => mpViaTexto(x.via) + ' · ' + accLabel(x.cuenta) + ' (pago ' + (x.i + 1) + ')';
+  return (opciones.length > 1 ? `<div style="margin-top:12px"><label>Qué pago se cobra con Mercado Pago (uno solo; el otro se anota)</label><select onchange="mpElegirAuto(this.value)">${opciones.map(x => `<option value="${x.i}"${x.i===o.i?' selected':''}>${esc(texto(x))}</option>`).join('')}</select></div>` : '')
+    + (venta.error ? `<p class="out" role="status" style="margin:10px 0 0">${esc(venta.error)}</p>`
+      : `<p class="mut" style="font-size:13px;margin:10px 0 0">Mercado Pago cobra ${fmt(venta.monto)} (${mpViaTexto(o.via)} · ${esc(accLabel(o.cuenta))}). "Ya lo cobré" la anota sin cobrar nada.</p>`);
+}
+function mpBotonesHtml({o, venta}){
+  return `<button class="s" onclick="cobrar()">Ya lo cobré</button><button class="b" onclick="mpCobrarAuto()"${venta.error ? ' disabled' : ''}>${o.via==='qr' ? 'Cobrar' : 'Mandar al posnet'}</button>`;
+}
+// Si faltaría stock, sin tocarlo: abre presentaciones en una copia y devuelve los renglones que no alcanzan.
+function mpFaltaStock(lines){
+  const antes = S.products.map(p => [p, p.stock]);
+  lines.forEach(l => { const p = l.productId && S.products.find(x => x.id===l.productId); if(p) autoOpen(p, l.qty, []); });
+  const faltan = lines.filter(l => l.productId && (S.products.find(p => p.id===l.productId)||{stock:0}).stock < l.qty);
+  antes.forEach(([p, n]) => { p.stock = n; });
+  return faltan;
+}
+let mpFrenados = [];
+async function mpCobrarAuto(otraVenta){
+  const a = mpOfrece();
+  if(!a){   // el botón quedó viejo (por ejemplo, otra pestaña dejó un cobro en espera)
+    if(mp && mp.pendiente()) alert(CobroFlujo.TEXTOS.yaHayEspera);
+    drawCart(); return;
+  }
+  if(a.venta.error){ alert(a.venta.error); return; }
+  const faltan = mpFaltaStock(cart);
+  if(faltan.length && !confirm('Stock insuficiente en: '+faltan.map(l=>l.name).join(', ')+'. ¿Cobrar igual? (el stock quedará en 0)')) return;
+  const pos = a.o.via==='qr' && mp.estado()[a.o.cuenta].pos;
+  const r = await mp.cobrar({datos:a.venta.datos, total:a.venta.total, monto:a.venta.monto, ticket:mpTicketActual(), qrImagen:pos ? pos.qrImagen : null, otraVenta:otraVenta || []});
+  if(r.tipo==='error' || r.tipo==='ocupado'){ if(r.codigo==='reconectar') mp.cargarEstado(); alert(r.error); }
+  else if(r.tipo==='frenado'){ mpFrenados = (otraVenta || []).concat(r.cobros.map(c => c.id)); mpDlgFrenado(r); }
+  else if(r.tipo==='existente') mpDlgExistente(r);
+}
+function mpOtraVenta(){ closeModal(); return mpCobrarAuto(mpFrenados); }
+
+/* --- textos de un cobro --- */
+const mpId = id => String(id).replace(/[^\w-]/g, '');
+function mpDescripcion(c){
+  const v = c.venta || {};
+  const items = (v.items || []).map(i => i.cantidad + '× ' + i.name).join(', ');
+  return `<p style="margin:2px 0"><b>${fmt(c.monto)}</b> · ${mpViaTexto(c.via)} · ${esc(accLabel(c.cuenta))}${v.cliente ? ' · ' + esc(v.cliente) : ''}</p>${items ? `<p class="mut" style="font-size:13px;margin:2px 0">${esc(items)}</p>` : ''}`;
+}
+const mpBoton = (texto, accion, quieto, clase) => `<div class="fit"><button class="${clase || 's'}" onclick="${accion}"${quieto ? ' disabled' : ''}>${texto}</button></div>`;
+
+/* --- diálogos al cobrar --- */
+const MP_MISMA_VENTA = 'Si es la venta que tenés cargada, cancelala después de registrar ese cobro, para no cobrarla otra vez.';
+function mpDlgFrenado(r){
+  const avisados = mp.avisos().map(a => a.id);
+  modal(`<h2>Antes de cobrar, mirá esto</h2><p class="low">Hay un cobro anterior de la misma cuenta y vía sin registrar, o que el cliente todavía podría pagar. No cobres dos veces la misma venta.</p>
+    <p class="mut">${MP_MISMA_VENTA}</p>
+    ${r.cobros.map(c => { const id = mpId(c.id); return `<div class="line">${mpDescripcion(c)}<div class="row" style="margin-top:8px">${
+      r.adoptable===c.id ? mpBoton('Es esta venta: registrarla', `mpAdoptar('${id}')`, false, 'b')
+      : avisados.includes(c.id) ? mpBoton('Verificar', `closeModal();mp.verificarCobro('${id}')`)
+      : mpBoton('Registrar acá', `closeModal();mpRegistrarAca('${id}')`)}</div></div>`; }).join('')}
+    <div class="row" style="margin-top:14px">${mpBoton('Cerrar', 'closeModal()')}${mpBoton('Es otra venta: cobrar igual', 'mpOtraVenta()')}</div>`);
+}
+function mpDlgExistente(r){
+  const c = r.cobro, id = mpId(c.id), abierto = ['creando','pendiente','cancelando'].includes(c.estado);
+  modal(`<h2>Ya hay un cobro</h2><p class="low">${esc(r.error)}</p><div class="line">${mpDescripcion(c)}</div>
+    <p class="mut">No se creó un cobro nuevo y la venta sigue cargada.${r.adoptable ? '' : ' ' + MP_MISMA_VENTA}</p>
+    <div class="row">${r.adoptable ? mpBoton(abierto ? 'Es esta venta: seguir con ese cobro' : 'Es esta venta: registrarla', `mpAdoptar('${id}')`, false, 'b')
+      : abierto ? mpBoton('Verificar', `closeModal();mp.verificarCobro('${id}')`) + mpBoton('Cancelar cobro', `closeModal();mp.cancelarCobro('${id}')`)
+      : mpBoton('Registrar acá', `closeModal();mpRegistrarAca('${id}')`)}${mpBoton('Cerrar', 'closeModal()')}</div>`);
+}
+// El cobro que ya existe es el de la venta cargada: pasa a ser su espera (y el ticket no queda para cobrarlo otra vez).
+async function mpAdoptar(id){
+  closeModal();
+  if(!mp.adoptar(id)){ alert('La venta cargada cambió. Revisá ese cobro en los avisos antes de cobrar de nuevo.'); return; }
+  const pagado = !['creando','pendiente','cancelando'].includes(mp.pendiente().cobro.estado);
+  render();
+  await mp.verificar();
+  // tocó "registrarla": si no se registra solo, se registra acá
+  if(pagado && mp.porRegistrar().some(c => c.id===id)) await mpRegistrarAca(id);
+}
+
+/* --- la espera --- */
+const mpImagen = u => typeof u === 'string' && /^(https:\/\/|data:image\/)/.test(u) ? u : '';
+function mpEsperaDatos(){
+  const r = mp.pendiente(), c = r.cobro, estado = c ? c.estado : null;
+  const titulo = r.fase==='preparando' ? 'Preparando el cobro…' : !r.id ? (r.falla ? 'Buscando el cobro…' : 'Creando el cobro…')
+    : estado==='cancelando' ? 'Cancelando…' : estado==='creando' ? 'Mercado Pago todavía no confirmó' : 'Esperando el pago…';
+  const textos = [...new Set([r.aviso, r.errorAccion, r.error, navigator.onLine ? null : 'Sin internet: no se puede consultar el cobro.'].filter(Boolean))];
+  return {r, titulo, textos, estado};
+}
+function mpEsperaBotones({r, estado}){
+  const quieto = mp.ocupada(), boton = (texto, accion, off, clase) => `<button class="${clase || 's'}" onclick="${accion}"${off || quieto ? ' disabled' : ''}>${texto}</button>`;
+  if(r.fase==='preparando') return '';
+  return boton('Verificar', 'mp.verificar()', false, 'b')
+    + (r.id ? boton('Cancelar cobro', 'mp.cancelar()', estado==='cancelando') + boton('Registrar sin verificar', 'mpRegistrarSinVerificar()') : '')
+    + (r.sinRastro || r.noEncontrado ? boton('Volver a la venta', 'mpAbandonar()') : '')
+    + (mp.puedeApartar() ? boton('Dejar en espera y vender a mano', 'mpApartar()') : '');
+}
+function mpEsperaHtml(){
+  const d = mpEsperaDatos(), r = d.r, via = r.datos.via, cuenta = r.datos.cuenta;
+  const caja = mp.estado() && mp.estado()[cuenta] && mp.estado()[cuenta].pos;
+  const img = mpImagen((caja && caja.qrImagen) || r.qrImagen);
+  const como = d.estado!=='pendiente' ? '' : via==='qr'
+    ? (img ? `<img class="mpqr" src="${esc(img)}" alt="QR de la caja para pagar"><p class="mut" style="text-align:center;margin:0">Que escanee este QR o el QR impreso del mostrador.</p>` : '<p class="mut">Que escanee el QR impreso del mostrador.</p>')
+    : '<p class="mut">El cobro se mandó al posnet: seguí los pasos ahí.</p>';
+  return `<h2 role="status">${d.titulo}</h2><div class="total">${fmt(r.monto)}</div>
+    <p class="mut" style="margin:6px 0 0">${mpViaTexto(via)} · ${esc(accLabel(cuenta))}${r.datos.cliente ? ' · ' + esc(r.datos.cliente) : ''}</p>
+    <p class="mut" style="font-size:13px;margin:2px 0 0">${esc(r.datos.items.map(i => i.cantidad + '× ' + i.name).join(', '))}</p>
+    ${r.total !== r.monto ? `<p class="mut" style="margin:6px 0 0">Total de la venta ${fmt(r.total)}. El resto se anota cuando se acredite.</p>` : ''}
+    ${como}
+    <div role="status">${d.textos.map(t => `<p class="low" style="margin:12px 0 0">${esc(t)}</p>`).join('')}</div>
+    <div class="mpbtns">${mpEsperaBotones(d)}</div>`;
+}
+function mpPintarEspera(){
+  const html = `<div class="vgrid mpsolo"><div class="ticket">${mpEsperaHtml()}</div></div>`;
+  if(html === mpUltimaEspera) return;   // sin cambios no se redibuja (ni se vuelve a anunciar)
+  mpUltimaEspera = html; $('#app').innerHTML = html;
+}
+function mpRegistrarSinVerificar(){
+  if(!confirm('La venta queda sin verificar. La Caja no puede saber si el cliente pagó de otra forma; si hay que devolver plata, se hace desde Mercado Pago.')) return;
+  return mp.sinVerificar();
+}
+function mpApartar(){
+  if(!confirm('Es para atender OTRAS ventas. El cobro queda en espera: si el pago entra, esa venta se registra sola, así que no la vuelvas a cargar. ¿Seguir?')) return;
+  mp.apartar();
+}
+function mpAbandonar(){
+  if(!confirm('Antes de cobrarla de otra forma, revisá en la actividad de Mercado Pago y en las ventas que no se haya pagado. ¿Volver a la venta?')) return;
+  mp.abandonar();
+}
+function mpVerEspera(){ mp.volver(); view = 'vender'; render(); }
+
+/* --- avisos fijos --- */
+function mpBarraHtml(){
+  if(!mp || !hasAccess() || !mp.hayAlgo()) return '';
+  const caja = (titulo, cuerpo, botones, grave, rol) => `<div class="monob${grave ? ' hi' : ''}" role="${rol || 'alert'}">${titulo ? `<b>${titulo}</b>` : ''}${cuerpo}<div class="row">${botones}</div></div>`;
+  const linea = (t, clase) => t ? `<p class="${clase || 'low'}">${esc(t)}</p>` : '';
+  let out = '';
+  const r = mp.pendiente();
+  if(r && !(view==='vender' && mp.esperaVisible())){
+    const d = mpEsperaDatos();
+    out += caja('Cobro en espera', `<p>${fmt(r.monto)} · ${mpViaTexto(r.datos.via)} · ${esc(accLabel(r.datos.cuenta))} · ${d.titulo}</p>` + (r.apartado ? d.textos.map(t => linea(t)).join('') : ''),
+      r.apartado ? `<div class="mpbtns" style="flex:1 1 100%">${mpEsperaBotones(d)}<button class="s" onclick="mpVerEspera()">Volver a la espera</button></div>` : mpBoton('Ver', 'mpVerEspera()'), false, 'status');
+  }
+  mp.avisos().forEach(a => {
+    const id = mpId(a.id), quieto = mp.ocupado(a.id);
+    out += caja('⚠ Ojo: revisá este cobro', mpDescripcion(a.cobro) + linea(a.texto, 'out') + linea(a.error),
+      mpBoton('Verificar', `mp.verificarCobro('${id}')`, quieto) + mpBoton('Cancelar', `mp.cancelarCobro('${id}')`, quieto) + mpBoton('Descartar aviso', `mpDescartarAviso('${id}')`, quieto, 'd'), true);
+  });
+  mp.porRegistrar().forEach(c => {
+    const id = mpId(c.id), quieto = mp.ocupado(c.id), u = mp.ultimo(c.id);
+    out += caja(c.estado==='acreditado' ? 'Cobro pagado sin registrar' : 'Venta sin verificar que falta registrar', mpDescripcion(c) + linea(mp.nota(c.id)),
+      (u && u.resultado==='revisar' ? mpBoton('Revisar', `mpRevisar('${id}')`, quieto, 'b') : mpBoton('Registrar acá', `mpRegistrarAca('${id}')`, quieto, 'b'))
+      + (c.sin_verificar ? '' : mpBoton('Descartar', `mpDescartar('${id}')`, quieto, 'd')), true);
+  });
+  mp.abiertos().forEach(c => {
+    const id = mpId(c.id), quieto = mp.ocupado(c.id);
+    out += caja('Cobro pendiente en ' + (c.dispositivo===mpDispositivo() ? 'este dispositivo' : 'otro dispositivo'), mpDescripcion(c) + linea(mp.nota(c.id)),
+      mpBoton('Verificar', `mp.verificarCobro('${id}')`, quieto) + mpBoton('Cancelar cobro', `mp.cancelarCobro('${id}')`, quieto), false, 'status');
+  });
+  mp.guardadas().forEach((g, i) => {
+    const t = g.ticket || {cart:[]};
+    out += caja('Venta sin cobrar guardada', `<p>${fmt(g.total)}${t.who ? ' · ' + esc(t.who) : ''} · ${esc(t.cart.map(l => l.qty + '× ' + l.name).join(', '))}</p>`,
+      mpBoton('Cargar en Vender', `mpCargarGuardada(${i})`) + mpBoton('Quitar', `mpQuitarGuardada(${i})`, false, 'd'), false, 'status');
+  });
+  mp.mensajes().forEach(m => { out += caja('', `<p>${esc(m.texto)}</p>`, mpBoton('Cerrar', `mp.cerrarMensaje('${mpId(m.id)}')`), m.grave, 'status'); });
+  return out;
+}
+let mpUltimaBarra = '';
+function mpPintar(){
+  try{
+    const el = $('#mpbar'); if(!el) return;
+    const html = mpBarraHtml();
+    if(html !== mpUltimaBarra){ mpUltimaBarra = html; el.innerHTML = html; }
+  }catch(e){ console.error(e); }
+}
+// Algo cambió en el cobro: se redibuja lo que haga falta sin pisar lo que se esté escribiendo.
+function mpCambio(que){
+  que = que || {};
+  mpPintar();
+  try{
+    if(!hasAccess()) return;
+    const escribiendo = !!(document.activeElement && /^(INPUT|SELECT|TEXTAREA)$/.test(document.activeElement.tagName));
+    const estado = JSON.stringify(mp && mp.estado()), cambioEstado = estado !== mpUltimoEstado;
+    mpUltimoEstado = estado;
+    if(view==='vender'){
+      const modo = mpModoVender();
+      if(modo !== mpModo) render();
+      else if(modo==='espera') mpPintarEspera();
+      else if(openSession() && $('#cartBox') && (que.ticket || (!escribiendo && mpFirmaDe(mpOfrece()) !== mpFirma))) drawCart();
+    } else if(!dlg.open && !escribiendo){
+      if((que.datos || que.ticket) && (view==='caja' || view==='stock' || (view==='hist' && ganUnlocked) || (view==='gan' && ganUnlocked))) keepScroll(render);
+      else if(view==='config' && ganUnlocked && cambioEstado) keepScroll(render);
+    }
+  }catch(e){ console.error(e); }
+}
+function mpCargarGuardada(i){
+  if(!mp.cargarGuardada(i)){ alert('Primero cobrá o cancelá la venta que está cargada.'); return; }
+  view = 'vender'; render();
+}
+function mpQuitarGuardada(i){ if(confirm('¿Quitar esta venta guardada? No está cobrada ni registrada.')) mp.quitarGuardada(i); }
+function mpDescartarAviso(id){
+  if(!confirm('¿Quitar este aviso? El cliente todavía podría pagar ese cobro y desde acá no se va a volver a revisar. Hacelo solo si ya lo revisaste en Mercado Pago.')) return;
+  mp.descartarAviso(id);
+}
+
+/* --- cobros por registrar --- */
+const MP_OCUPADO = 'Ya hay un pedido en curso para ese cobro. Esperá a que termine y fijate cómo quedó.';
+async function mpRegistrarAca(id){
+  const r = await mp.registrarAca(id);
+  if(r.resultado==='ocupado') alert(MP_OCUPADO);
+  else if(r.resultado==='revisar') mpDlgRevisar(id, r.marca);
+}
+function mpRevisar(id){ const u = mp.ultimo(id); if(u && u.resultado==='revisar') mpDlgRevisar(id, u.marca); }
+let mpRevision = null;   // lo que la persona tiene delante: solo esa marca se confirma
+function mpDlgRevisar(id, marca){
+  mpRevision = typeof marca === 'number' ? {id, marca} : null;
+  const c = mp.porRegistrar().find(x => x.id===id);
+  modal(`<h2>Revisar antes de registrar</h2>${c ? `<div class="line">${mpDescripcion(c)}</div>` : ''}
+    <p>Este cobro ya se había registrado en otra pestaña de este dispositivo, pero la venta no aparece.</p>
+    <p class="out"><b>⚠ Confirmar puede descontar el stock dos veces</b>: si la venta se subió en parte (el stock sí, la venta no), o si hay otra pestaña de la caja abierta con la venta sin subir.</p>
+    <p>Antes de confirmar: revisá el stock y las ventas (Historial) y cerrá las otras pestañas de la caja. Si hay otra abierta, esperá a que sincronice.</p>
+    ${mpRevision ? '' : '<p class="low">Este registro no se puede confirmar desde acá. Cargá la venta a mano solo después de revisarla.</p>'}
+    <div class="row">${mpBoton('Cancelar', 'closeModal()')}${mpRevision ? mpBoton('Ya revisé: registrar', 'mpConfirmarRevisado()') : ''}</div>`);
+}
+async function mpConfirmarRevisado(){
+  const v = mpRevision; if(!v) return;
+  mpRevision = null; closeModal();
+  const r = await mp.confirmarRevisado(v.id, v.marca);
+  if(r.resultado==='ocupado') alert(MP_OCUPADO + ' Tu confirmación no se usó.');
+  else if(r.resultado==='revisar') mpDlgRevisar(v.id, r.marca);   // es otro registro: hay que revisarlo de nuevo
+}
+function mpDescartar(id){
+  if(!confirm('¿Descartar este cobro pagado? La venta no se registra. Descartar no devuelve la plata: la devolución se hace en Mercado Pago.')) return;
+  return mp.descartar(id);
+}
+
+/* --- cierre de caja --- */
+function mpEnCierre(){ try{ return !!mp && mp.cierreRelevante(); }catch(e){ console.error(e); return false; } }
+async function mpRevisarCierre(sesionId){
+  try{ return await mp.revisarCierre(sesionId); }
+  catch(e){ console.error(e); return {bloqueo:null, avisos:[CobroFlujo.TEXTOS.cierreSinLista]}; }
+}
+let mpTurnoCierre = 0, mpConfirmando = false;
+async function mpAbrirCierre(){
+  const s = openSession(), turno = ++mpTurnoCierre; if(!s) return;
+  modal('<h2>Cerrar caja</h2><p class="mut" role="status">Revisando cobros pendientes…</p><button class="s" onclick="closeModal()">Cancelar</button>');
+  const r = await mpRevisarCierre(s.id);
+  if(turno !== mpTurnoCierre || !dlg.open) return;   // se canceló mientras se revisaba
+  closeModal();
+  if(r.bloqueo){ alert(r.bloqueo); return; }
+  if(r.avisos.length && !confirm(r.avisos.join('\n\n') + '\n\n¿Cerrar la caja igual?')) return;
+  cerrarDlgYa();
+}
+// Mientras se contaba la plata pudo aparecer un cobro pendiente: se mira de nuevo antes de cerrar.
+async function mpConfirmarCierre(){
+  if(mpConfirmando) return;
+  mpConfirmando = true;
+  try{
+    const r = await mpRevisarCierre(closingId);
+    if(!dlg.open) return;
+    if(r.bloqueo){ alert(r.bloqueo); return; }
+    cerrarCajaYa();
+  } finally { mpConfirmando = false; }
+}
+
+/* --- configuración --- */
+function mpCuentasHtml(){
+  try{
+    const estado = mp && mp.estado(); if(!estado) return '';
+    return `<div style="margin-top:16px"><h2 style="font-size:17px;margin-bottom:4px">Mercado Pago</h2>
+      <p class="mut" style="margin:0 0 4px;font-size:13px">Una cuenta conectada puede cobrar con QR y posnet desde Vender. Sin conectar, se cobra como siempre.</p>
+      ${accKeys().map(k => {
+        const e = estado[k] || {}, accion = f => `${f}('${k}')`;
+        if(!e.conectada) return `<div class="line"><div class="ln"><span>${esc(accLabel(k))}</span><span class="tag">Sin conectar</span></div><div class="row" style="margin-top:8px">${mpBoton('Conectar con Mercado Pago', accion('mpConectar'))}</div></div>`;
+        return `<div class="line"><div class="ln"><span>${esc(accLabel(k))}</span><span class="tag">${e.reconectar ? 'Hay que reconectar' : 'Conectada'}</span></div>
+          ${e.reconectar ? '<p class="low" style="margin:6px 0 0">Hay que volver a conectar esta cuenta: el permiso venció o se quitó. Mientras tanto cobra como siempre.</p>' : ''}
+          <p class="mut" style="margin:6px 0 0">Caja QR: ${e.pos ? '<b>' + esc(e.pos.nombre) + '</b>' : 'sin elegir'} · Posnet: ${e.terminalId ? '<b>' + esc(e.terminalId) + '</b>' : 'sin elegir'}</p>
+          <div class="row" style="margin-top:8px">${mpBoton('Caja QR', accion('mpCajas'))}${mpBoton('Posnet', accion('mpTerminales'))}${e.reconectar ? mpBoton('Probar de nuevo', accion('mpProbar')) : ''}${mpBoton('Reconectar', accion('mpConectar'))}${mpBoton('Desconectar', accion('mpDesconectar'), false, 'd')}</div></div>`;
+      }).join('')}</div>`;
+  }catch(e){ console.error(e); return ''; }
+}
+const mpConfig = datos => mpFuncion('mp-config', datos);
+const mpErrorDe = (r, porDefecto) => (r.cuerpo && r.cuerpo.error) || porDefecto;
+const MP_SIN_RESPUESTA = 'No se pudo hablar con el servidor. Revisá internet y probá de nuevo.';
+async function mpRecargarCuentas(){ await mp.cargarEstado(); if(!dlg.open && view==='config') keepScroll(render); }
+async function mpConectar(k){
+  const r = await mpFuncion('mp-conectar', {cuenta:k});
+  const url = r.status===200 && r.cuerpo && r.cuerpo.url;
+  // solo se navega a la autorización de Mercado Pago
+  if(typeof url === 'string' && /^https:\/\/auth\.mercadopago\.com(\.ar)?\//.test(url)) location.href = url;
+  else alert(mpErrorDe(r, MP_SIN_RESPUESTA));
+}
+// El permiso puede poder renovarse todavía: pedir las cajas lo intenta.
+async function mpProbar(k){
+  const r = await mpConfig({accion:'listar_cajas', cuenta:k});
+  if(r.status!==200) alert(mpErrorDe(r, MP_SIN_RESPUESTA));
+  await mpRecargarCuentas();
+}
+async function mpDesconectar(k){
+  const p = mp.pendiente();
+  if(p && p.datos.cuenta===k){ alert('Hay un cobro en espera en esa cuenta. Terminalo o cancelalo antes de desconectar.'); return; }
+  if(!confirm('¿Desconectar "' + accLabel(k) + '" de Mercado Pago? Vuelve a cobrar como siempre. El modo del posnet no cambia: si está en modo PDV, queda así.')) return;
+  const r = await mpConfig({accion:'desconectar', cuenta:k});
+  if(r.status!==200) alert(mpErrorDe(r, MP_SIN_RESPUESTA));
+  await mpRecargarCuentas();
+}
+let mpCfg = {cuenta:'', cajas:[], terminales:[]}, mpGuardando = false;
+function mpAbrirLista(titulo){ modal(`<h2>${titulo}</h2><p class="mut" role="status">Consultando…</p><button class="s" onclick="closeModal()">Cancelar</button>`); }
+const mpCerrarDlgBtn = '<button class="s" style="width:100%;margin-top:12px" onclick="closeModal()">Cerrar</button>';
+async function mpCajas(k){
+  const titulo = 'Caja QR · ' + esc(accLabel(k));
+  mpAbrirLista(titulo);
+  const r = await mpConfig({accion:'listar_cajas', cuenta:k});
+  if(!dlg.open) return;
+  const cajas = r.status===200 && r.cuerpo && Array.isArray(r.cuerpo.cajas) ? r.cuerpo.cajas : null;
+  mpCfg = {cuenta:k, cajas:cajas || [], terminales:[]};
+  const campo = (id, l) => `<div class="field"><label>${l}</label><input id="mpc-${id}" autocomplete="off"></div>`;
+  modal(`<h2>${titulo}</h2>
+    <p class="low" style="margin-top:0">Ojo: si elegís la del QR impreso del mostrador, un cobro creado acá puede aparecerle a quien escanee ese cartel.</p>
+    ${!cajas ? `<p class="out">${esc(mpErrorDe(r, MP_SIN_RESPUESTA))}</p>` : cajas.length ? cajas.map((c, i) => `<div class="line"><div class="ln"><span>${esc(c.nombre)}</span>${c.elegida ? '<span class="tag">Elegida</span>' : `<button class="s" onclick="mpElegirCaja(${i})">Elegir</button>`}</div></div>`).join('') : '<p class="mut">La cuenta todavía no tiene cajas QR.</p>'}
+    <div id="mpmsg" class="out" role="status" style="margin:8px 0"></div>
+    <details><summary>Crear una caja QR nueva</summary>${campo('nombre','Nombre')}${campo('calle','Calle')}${campo('numero','Número')}${campo('ciudad','Ciudad')}${campo('provincia','Provincia')}${campo('latitud','Latitud (ej: -34.60)')}${campo('longitud','Longitud (ej: -58.38)')}
+    <button class="b" onclick="mpCrearCaja()">Crear caja</button></details>${mpCerrarDlgBtn}`);
+}
+// Un cambio de caja o de posnet: de a uno, con el error del servidor a la vista.
+async function mpCambiarConfig(datos){
+  if(mpGuardando) return;
+  mpGuardando = true;
+  const msg = t => { const e = $('#mpmsg'); if(e) e.textContent = t; };
+  msg('Guardando…');
+  try{
+    const r = await mpConfig(datos);
+    if(r.status!==200){ msg(mpErrorDe(r, MP_SIN_RESPUESTA)); return; }
+    closeModal();
+    await mpRecargarCuentas();
+  } finally { mpGuardando = false; }
+}
+function mpElegirCaja(i){
+  const c = mpCfg.cajas[i]; if(!c) return;
+  if(!confirm('¿Usar la caja "' + c.nombre + '"?\n\nSi es la del QR impreso del mostrador, un cobro creado acá puede aparecerle a quien escanee ese cartel.')) return;
+  return mpCambiarConfig({accion:'elegir_caja', cuenta:mpCfg.cuenta, external_pos_id:c.externalPosId});
+}
+function mpCrearCaja(){
+  const crear = {};
+  ['nombre','calle','numero','ciudad','provincia','latitud','longitud'].forEach(k => { crear[k] = String($('#mpc-' + k).value || '').trim(); });
+  ['latitud','longitud'].forEach(k => { crear[k] = crear[k].replace(',', '.'); });
+  return mpCambiarConfig({accion:'crear_caja', cuenta:mpCfg.cuenta, crear});
+}
+async function mpTerminales(k){
+  const titulo = 'Posnet · ' + esc(accLabel(k));
+  mpAbrirLista(titulo);
+  const r = await mpConfig({accion:'listar_terminales', cuenta:k});
+  if(!dlg.open) return;
+  const lista = r.status===200 && r.cuerpo && Array.isArray(r.cuerpo.terminales) ? r.cuerpo.terminales : null;
+  mpCfg = {cuenta:k, cajas:[], terminales:lista || []};
+  modal(`<h2>${titulo}</h2>
+    <p class="mut" style="margin-top:0">Para cobrar desde acá, el posnet tiene que estar ya en modo PDV. Esta app no pasa un posnet a modo PDV: todavía no se sabe cómo volverlo atrás.</p>
+    ${!lista ? `<p class="out">${esc(mpErrorDe(r, MP_SIN_RESPUESTA))}</p>` : lista.length ? lista.map((t, i) => `<div class="line"><div class="ln"><span style="overflow-wrap:anywhere">${esc(t.id)}</span>${t.modo!=='PDV' ? '' : t.elegida ? '<span class="tag">Elegido</span>' : `<button class="s" onclick="mpUsarTerminal(${i})">Usar este posnet</button>`}</div><p class="mut" style="margin:4px 0 0;font-size:13px">Modo ${esc(t.modo || 'desconocido')}${t.modo==='PDV' ? '' : ': no se puede usar desde acá'}</p></div>`).join('') : '<p class="mut">La cuenta no tiene posnets vinculados.</p>'}
+    <div id="mpmsg" class="out" role="status" style="margin:8px 0"></div>${mpCerrarDlgBtn}`);
+}
+function mpUsarTerminal(i){
+  const t = mpCfg.terminales[i]; if(!t || t.modo!=='PDV') return;
+  return mpCambiarConfig({accion:'modo_terminal', cuenta:mpCfg.cuenta, terminal_id:t.id, modo:'PDV'});
 }
 
 boot();
