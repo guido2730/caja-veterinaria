@@ -440,6 +440,50 @@ for (const sinIdb of [false, true]) {
   })
 }
 
+test('tres pestañas: una confirmación vieja no vuelve a registrar lo que otra ya registró después de revisar', async () => {
+  const locks = locksCompartidos()
+  const a = await preparar({ locks })
+  const abrir = () => abrirApp({ disco: a.disco, local: a.local, nube: a.nube, cobros: a.cobros, locks })
+  const b = await abrir()
+  const c = await abrir()
+  // A registra, no sube y se cierra
+  a.cobros.colgar = (body) => { if (body.accion === 'tomar') a.nube.online = false; return false }
+  assert.equal((await registrar(a)).resultado, 'registrado')
+  a.cobros.colgar = null
+  a.nube.online = true
+  a.cerrar()
+  // B y C piden revisar la misma marca vieja
+  for (const t of [b, c]) t.ctx.__cobro = cobroDe('disp-mostrador')
+  assert.equal((await b.run('registrarCobro(__cobro)')).resultado, 'en_curso')
+  a.disco.datos.get('mp:' + ID).ts -= 10 * 60 * 1000
+  const vieja = a.disco.datos.get('mp:' + ID).ts
+  const rb = await b.run('registrarCobro(__cobro)')
+  const rc = await c.run('registrarCobro(__cobro)')
+  // B confirma y registra; su subida también falla
+  b.ctx.__marca = vieja
+  a.cobros.colgar = (body) => { if (body.accion === 'tomar') a.nube.online = false; return false }
+  assert.deepEqual({ ...(await b.run('registrarCobro(__cobro, {revisado: __marca})')) }, { resultado: 'registrado', avisado: false, guardado: true })
+  a.cobros.colgar = null
+  a.nube.online = true
+  b.cerrar()
+  assert.notEqual(a.disco.datos.get('mp:' + ID).ts, vieja)
+  // C confirma con la marca vieja: no registra (la marca de B es reciente)
+  c.ctx.__marca = vieja
+  assert.deepEqual({ ...(await c.run('registrarCobro(__cobro, {revisado: __marca})')) }, { resultado: 'en_curso' })
+  assert.equal(c.run('S.movements.filter(m => m.mpCobro).length'), 0)
+  // B sube: una venta, stock descontado una vez
+  assert.equal(await b.run('sync(true)'), true)
+  await c.run('sync(true)')
+  assert.deepEqual(stockNube(a.nube), { caja: 1, uni: 2, x: 1 })
+  assert.equal(ventasNube(a.nube).length, 1)
+  assert.equal((await c.run('registrarCobro(__cobro, {revisado: __marca})')).resultado, 'ya_registrado')
+  assert.deepEqual(stockNube(a.nube), { caja: 1, uni: 2, x: 1 })
+  // 'revisar' trae la marca que se revisó, para confirmarla
+  assert.deepEqual({ ...rb }, { resultado: 'revisar', marca: vieja })
+  assert.deepEqual({ ...rc }, { resultado: 'revisar', marca: vieja })
+  c.cerrar()
+})
+
 test('dos pestañas: si la primera se cerró sin subir, la venta se pierde de este dispositivo y se pide revisar', async () => {
   const { a, b } = await dosPestanas()
   // A se cerró. B guarda su memoria: lo que A había guardado (venta y stock) ya no está en el dispositivo.
@@ -452,11 +496,14 @@ test('dos pestañas: si la primera se cerró sin subir, la venta se pierde de es
   const marca = a.disco.datos.get('mp:' + ID)
   assert.ok(marca && marca.ts)
   marca.ts -= 10 * 60 * 1000
-  assert.deepEqual({ ...(await b.run('registrarCobro(__cobro)')) }, { resultado: 'revisar' })
-  assert.deepEqual({ ...(await b.run('registrarCobro(__cobro, {forzar:true})')) }, { resultado: 'revisar' })
+  const r = await b.run('registrarCobro(__cobro)')
+  assert.deepEqual({ ...r }, { resultado: 'revisar', marca: marca.ts })
+  assert.deepEqual({ ...(await b.run('registrarCobro(__cobro, {forzar:true})')) }, { resultado: 'revisar', marca: marca.ts })
+  assert.deepEqual({ ...(await b.run('registrarCobro(__cobro, {revisado:true})')) }, { resultado: 'revisar', marca: marca.ts })
   assert.equal(b.run('S.movements.filter(m => m.mpCobro).length'), 0)
-  // alguien revisó y confirma que falta: se registra una vez
-  assert.equal((await b.run('registrarCobro(__cobro, {revisado:true})')).resultado, 'registrado')
+  // alguien revisó esa marca y confirma que falta: se registra una vez
+  b.ctx.__marca = r.marca
+  assert.equal((await b.run('registrarCobro(__cobro, {revisado: __marca})')).resultado, 'registrado')
   assert.deepEqual(stockNube(b.nube), { caja: 1, uni: 2, x: 1 })
   assert.equal(ventasNube(b.nube).length, 1)
   assert.equal((await b.run('registrarCobro(__cobro)')).resultado, 'ya_registrado')

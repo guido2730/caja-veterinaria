@@ -244,7 +244,9 @@
   // que sobrevive a eso. Con marca y sin la venta en memoria no se registra
   // nunca solo: 'en_curso' mientras la marca es reciente (otra pestaña la
   // está subiendo) y después 'revisar' (hace falta que alguien mire el stock y
-  // las ventas). Solo { revisado: true } la saltea.
+  // las ventas; el resultado trae `marca`, el ts de la marca revisada). Solo
+  // { revisado: <esa marca> } la saltea, y solo si la guardada sigue siendo esa
+  // y sigue vieja: si otra pestaña registró después, su marca es otra.
   // Resultado: { resultado } con resultado en RESULTADOS; 'registrado' y
   // 'ya_registrado' traen avisado (el servidor lo anotó), 'registrado' también
   // guardado (quedó guardado en el dispositivo), 'error' trae status y error.
@@ -324,7 +326,9 @@
     }
 
     // Si hay marca de este cobro y la venta no está en memoria, por qué no se registra; si no, null.
-    async function frenoPorMarca(id) {
+    // `revisado` (el ts de la marca que una persona revisó) la deja pasar solo si la guardada sigue
+    // siendo esa misma y sigue vieja: si otra pestaña registró después, hay otra marca y no pasa.
+    async function frenoPorMarca(id, revisado) {
       if (yaRegistrado(deps.movimientos(), id)) return null
       let m
       try {
@@ -333,7 +337,10 @@
         return { resultado: 'error', error: 'No se pudo leer lo guardado en este dispositivo. Probá de nuevo.' }
       }
       if (!m || yaRegistrado(deps.movimientos(), id)) return null
-      return { resultado: estadoMarca(m, reloj(), deps.vidaMarca || VIDA_MARCA_MS) }
+      const estado = estadoMarca(m, reloj(), deps.vidaMarca || VIDA_MARCA_MS)
+      const ts = Number(m.ts)
+      if (estado === 'revisar' && Number.isFinite(ts) && revisado === ts) return null
+      return estado === 'revisar' ? { resultado: 'revisar', marca: Number.isFinite(ts) ? ts : null } : { resultado: estado }
     }
 
     async function correr(cobro, forzar, revisado) {
@@ -342,7 +349,7 @@
       // 1
       if (!(await intentar(deps.sincronizar))) return { resultado: 'sin_conexion' }
       // 2
-      if (!revisado) { const f = await frenoPorMarca(id); if (f) return f }
+      { const f = await frenoPorMarca(id, revisado); if (f) return f }
       if (yaRegistrado(deps.movimientos(), id)) return { resultado: 'ya_registrado', avisado: await avisar(id, disp) }
       if (!sesionDestino(deps.sesiones(), cobro.sesion_id)) return { resultado: 'sin_caja' }
       // 3
@@ -353,7 +360,7 @@
       }
       if (!t.cuerpo || t.cuerpo.ok !== true) return { resultado: 'sin_permiso' }
       // La marca otra vez, justo antes del paso 4 (sin bloqueo entre pestañas, otra pudo registrar mientras se tomaba).
-      if (!revisado) { const f = await frenoPorMarca(id); if (f) return f }
+      { const f = await frenoPorMarca(id, revisado); if (f) return f }
       // 4
       const paso = registrarAhora(cobro)
       if (paso.ya) {
@@ -373,14 +380,15 @@
     // Una llamada repetida para el mismo cobro mientras corre devuelve la misma
     // promesa; los registros de esta pestaña van de a uno, y entre pestañas
     // con navigator.locks.
-    // { revisado: true } solo cuando una persona revisó que la venta falta (después de 'revisar').
-    function registrar(cobro, { forzar = false, revisado = false } = {}) {
+    // { revisado: <marca> } solo cuando una persona revisó que la venta falta: el número `marca` que
+    // trajo 'revisar'. Cualquier otro valor (true incluido) no saltea nada.
+    function registrar(cobro, { forzar = false, revisado = null } = {}) {
       const problema = cobroInvalido(cobro)
       if (problema) return Promise.resolve({ resultado: 'error', error: problema })
       if (typeof deps.marca !== 'function') return Promise.resolve({ resultado: 'error', error: 'Falta la marca de registro.' })
       if (enCurso.has(cobro.id)) return enCurso.get(cobro.id)
       const p = cola
-        .then(() => conBloqueo(deps.locks, () => correr(cobro, forzar, revisado === true), deps.esperaBloqueo || ESPERA_BLOQUEO_MS))
+        .then(() => conBloqueo(deps.locks, () => correr(cobro, forzar, typeof revisado === 'number' ? revisado : null), deps.esperaBloqueo || ESPERA_BLOQUEO_MS))
         .catch((e) => ({ resultado: 'error', error: String((e && e.message) || e) }))
       cola = p
       enCurso.set(cobro.id, p)

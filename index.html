@@ -2116,8 +2116,9 @@ function mpRegistrarLocal(cobro, movs, marca){
   return persistJuntas(['movements','products','stocklog'], [['mp:' + cobro.id, marca]]);
 }
 let mpMotor = null;
-/* registrarCobro(cobro, {forzar, revisado}) → Promise<{resultado, avisado?, guardado?, status?, error?}>; resultado es uno de
-   CobroMP.RESULTADOS. revisado: solo cuando una persona revisó un 'revisar'. No redibuja: lo hace quien llama. */
+/* registrarCobro(cobro, {forzar, revisado}) → Promise<{resultado, avisado?, guardado?, marca?, status?, error?}>; resultado es uno
+   de CobroMP.RESULTADOS. revisado: el `marca` que trajo un 'revisar', solo cuando una persona lo revisó. No redibuja: lo hace quien
+   llama. */
 function registrarCobro(cobro, opts){
   if(typeof CobroMP === 'undefined') return Promise.resolve({resultado:'error', error:'No se cargó cobro-mp.js: recargá la app.'});
   if(!mpMotor) mpMotor = CobroMP.crearRegistro({

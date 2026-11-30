@@ -941,14 +941,60 @@ test('registrar: con marca de otra pestaña y sin la venta en memoria no registr
   assert.deepEqual(await d.motor.registrar(cobroDe()), { resultado: 'en_curso' })
   assert.deepEqual(await d.motor.registrar(cobroDe(), { forzar: true }), { resultado: 'en_curso' })
   ahora = 1000 + 5 * MIN
-  assert.deepEqual(await d.motor.registrar(cobroDe()), { resultado: 'revisar' })
-  assert.deepEqual(await d.motor.registrar(cobroDe(), { forzar: true }), { resultado: 'revisar' })
+  assert.deepEqual(await d.motor.registrar(cobroDe()), { resultado: 'revisar', marca: 1000 })
+  assert.deepEqual(await d.motor.registrar(cobroDe(), { forzar: true }), { resultado: 'revisar', marca: 1000 })
+  // true, otro número o texto no saltean la marca
+  for (const revisado of [true, 999, '1000', 1001]) {
+    assert.deepEqual(await d.motor.registrar(cobroDe(), { revisado }), { resultado: 'revisar', marca: 1000 })
+  }
   assert.deepEqual(servidor.llamadas, [])
   assert.equal(d.registros, 0)
-  // una persona revisó que la venta falta: se registra una vez
-  assert.equal((await d.motor.registrar(cobroDe(), { revisado: true })).resultado, 'registrado')
-  assert.equal((await d.motor.registrar(cobroDe(), { revisado: true })).resultado, 'ya_registrado')
+  // una persona revisó esa marca y confirma que la venta falta: se registra una vez
+  assert.equal((await d.motor.registrar(cobroDe(), { revisado: 1000 })).resultado, 'registrado')
+  assert.equal((await d.motor.registrar(cobroDe(), { revisado: 1000 })).resultado, 'ya_registrado')
   assert.equal(d.registros, 1)
+  assert.equal(d.marcas.get(ID).ts, ahora)
+})
+
+test('registrar: la confirmación vale solo para la marca revisada y si sigue vieja', async () => {
+  const servidor = servidorDeCobros([cobroDe({ registra: 'disp-1' })])
+  let ahora = 1000 + 10 * MIN
+  const marcas = new Map([[ID, { ts: 1000 }]])
+  const d = dispositivoFalso({ servidor, marcas, reloj: () => ahora })
+  // otra pestaña registró después de la revisión: su marca es otra (y reciente)
+  marcas.set(ID, { ts: ahora - MIN })
+  assert.deepEqual(await d.motor.registrar(cobroDe(), { revisado: 1000 }), { resultado: 'en_curso' })
+  // con el tiempo esa también pide revisar, con su propia marca
+  ahora += 10 * MIN
+  assert.deepEqual(await d.motor.registrar(cobroDe(), { revisado: 1000 }), { resultado: 'revisar', marca: ahora - 11 * MIN })
+  // la misma marca, pero de nuevo reciente (reloj atrasado): no pasa
+  marcas.set(ID, { ts: 5000 })
+  ahora = 5000 + MIN
+  assert.deepEqual(await d.motor.registrar(cobroDe(), { revisado: 5000 }), { resultado: 'en_curso' })
+  assert.equal(d.registros, 0)
+  assert.deepEqual(servidor.llamadas, [])
+})
+
+test('registrar: si la marca revisada cambia mientras se tomaba, no registra', async () => {
+  const servidor = servidorDeCobros([cobroDe({ registra: 'disp-1' })])
+  const ahora = 1000 + 10 * MIN
+  const marcas = new Map([[ID, { ts: 1000 }]])
+  const d = dispositivoFalso({ servidor, marcas, reloj: () => ahora })
+  servidor.fallar((accion) => { if (accion === 'tomar') marcas.set(ID, { ts: ahora }); return null })
+  assert.deepEqual(await d.motor.registrar(cobroDe(), { revisado: 1000 }), { resultado: 'en_curso' })
+  assert.equal(d.registros, 0)
+})
+
+test('registrar: dos confirmaciones de la misma marca a la vez registran una sola vez', async () => {
+  const servidor = servidorDeCobros([cobroDe({ registra: 'disp-1' })])
+  const marcas = new Map([[ID, { ts: 1000 }]]), cloud = nube(), locks = locksFalsos()
+  const reloj = () => 1000 + 10 * MIN
+  const b = dispositivoFalso({ servidor, cloud, marcas, locks, reloj })
+  const c = dispositivoFalso({ servidor, cloud, marcas, locks, reloj })
+  const [rb, rc] = await Promise.all([b.motor.registrar(cobroDe(), { revisado: 1000 }), c.motor.registrar(cobroDe(), { revisado: 1000 })])
+  assert.deepEqual([rb.resultado, rc.resultado].sort(), ['registrado', 'ya_registrado'])
+  assert.equal(b.registros + c.registros, 1)
+  assert.equal(cloud.stock.get('p1'), 9)
 })
 
 test('registrar: si la venta marcada llega con la sincronización, solo avisa', async () => {
