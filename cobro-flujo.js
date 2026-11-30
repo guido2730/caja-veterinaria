@@ -29,6 +29,11 @@
   const MAX_SOLTADOS = 500
   // Con internet y nuestro servidor fallando sin parar por una espera este tiempo, se puede quitar.
   const FALLA_SERVIDOR_MS = 10 * 60 * 1000
+  // "Sin parar": un hueco más largo que esto entre dos fallas (app cerrada, sin
+  // sesión, equipo dormido) empieza la cuenta de nuevo.
+  const HUECO_FALLA_MS = 2 * 60 * 1000
+  // Diferencia de reloj que se tolera entre dispositivos al buscar una venta ya cargada.
+  const MARGEN_RELOJ_MS = 2 * 60 * 1000
   // El único aviso del servidor que asegura que la order existe y sigue viva
   // (resolver.js, MENSAJES.ordenViva). Solo ahí "Cancelar" sirve sobre un cerrado.
   const ORDEN_VIVA = /todavía permite pagar este cobro/i
@@ -98,9 +103,30 @@
       ventaCanonica(c.venta) === ventaCanonica({ items: d.items, ajuste: d.ajuste, cliente: d.cliente, pagos: d.pagos })
   }
 
+  // Se prefiere uno sin cargar. Uno que ya está cargado acá y el servidor todavía
+  // lista también es el de ese pedido: la espera termina sin devolver la venta.
   function buscarCreado(cobros, pedido, yaEsta) {
-    const posibles = (cobros || []).filter((c) => coincide(c, pedido) && !yaEsta(c.id))
-    return posibles.find(abierto) || posibles[0] || null
+    const posibles = (cobros || []).filter((c) => coincide(c, pedido))
+    const sinCargar = posibles.filter((c) => !yaEsta(c.id))
+    return sinCargar.find(abierto) || sinCargar[0] || posibles[0] || null
+  }
+
+  // Si entre las ventas cargadas ya está la de ese pedido, de un cobro que no se
+  // conocía al pedirlo y posterior al pedido (por ejemplo, la registró otro
+  // dispositivo y la lista ya no lo trae). Compara pagos, productos y cliente.
+  function ventaCargada(movimientos, pedido, reglas) {
+    const d = pedido && pedido.datos
+    if (!d || !Array.isArray(d.pagos) || !d.pagos.length || pedido.fase !== 'creando') return false
+    const firma = (ms) => JSON.stringify([
+      ms.map((m) => [m.method, Number(m.amount), m.account || '', m.who || '']),
+      (ms[0].items || []).map((i) => [i.productId == null ? null : i.productId, i.name, Number(i.price), Number(i.qty)]),
+    ])
+    const buscada = firma(reglas.movimientosDeCobro({ id: 'x', cuenta: d.cuenta, venta: d }, '', null))
+    const orden = (m) => Number(String(m.id).slice(String(m.id).lastIndexOf('-') + 1))
+    const previos = pedido.previos || []
+    return (movimientos || []).some((m) => !!m && !!m.mpCobro && !previos.includes(m.mpCobro) &&
+      Date.parse(m.ts) >= pedido.ts - MARGEN_RELOJ_MS &&
+      firma(movimientos.filter((x) => x.saleId === 'mp-' + m.mpCobro).sort((a, b) => orden(a) - orden(b))) === buscada)
   }
 
   // Qué decirle a la persona después de registrarCobro. -> { texto, grave }
@@ -135,6 +161,7 @@
   //   movimientos() / sesiones() / dispositivo()
   //   almacen             localStorage
   //   online() / conSesion() / reloj?() / plazo? (ms)
+  //   sincronizar() -> Promise<boolean>   (true solo si subió y bajó todo)
   //   ticket: { vaciar(), cargar(t) -> false si hay otra venta cargada, igual(t) }
   //   marcarVerificada(cobroId, fecha) -> si cambió algo
   //   cambio({ datos })   algo cambió: volver a dibujar
@@ -354,8 +381,34 @@
     const opciones = (pagos, cuentaPorDefecto) => (estado && deps.online() && !pendiente()
       ? opcionesAuto(pagos, estado, cuentaPorDefecto) : [])
 
+    // --- la espera sin id ------------------------------------------------------
+    // La espera toma su cobro: desde acá son una sola cosa. -> la espera
+    function enlazar(token, c) {
+      const rec = cambiarPendiente(token, { id: c.id, cobro: c, fase: 'esperando', falla: false, error: null, sinRastro: false, noEncontrado: false })
+      anotarApartado(rec)
+      return rec
+    }
+    // En el mismo paso en que se guarda una lista, antes de que nadie pueda ofrecer
+    // o registrar por su cuenta el cobro de una espera que todavía no lo conoce.
+    function enlazarConLista(cobros) {
+      const rec = pendiente()
+      if (!rec || rec.id || rec.fase !== 'creando') return
+      const c = buscarCreado(cobros, rec, yaEsta)
+      if (c) enlazar(rec.token, c)
+    }
+    // La venta de la espera ya figura entre las cargadas: nunca vuelve a Vender.
+    const yaCargada = (rec) => (rec.id ? yaEsta(rec.id) : ventaCargada(deps.movimientos(), rec, reglas))
+    function terminarYaCargada(token) {
+      const rec = quitarPendiente(token)
+      if (!rec) return false
+      decir(rec.id || rec.token, TEXTOS.yaEstaba, true)
+      cambio({ ticket: true, datos: true })
+      return true
+    }
+
     // --- lista del servidor --------------------------------------------------
     function aplicarLista(cobros) {
+      enlazarConLista(cobros)
       abiertosLista = cobros.filter(abierto)
       escribir(CLAVES.sinRegistrar, cobros.filter((c) => !abierto(c) && registrableEnServidor(c)))
       for (const c of cobros) {
@@ -509,14 +562,17 @@
     function anotarServidor(token, r) {
       const rec = pendiente()
       if (!rec || rec.token !== token) return
-      const antes = rec.falloDesde == null ? null : rec.falloDesde
       const c = r.red ? null : cobroDe(r, rec.id)
-      let desde = antes
-      if (r.red) desde = null
-      else if (r.status >= 500 || (r.status === 404 && !c)) desde = antes === null ? reloj() : antes
-      else if (r.status < 300 || c) desde = null
-      if (desde !== antes) cambiarPendiente(token, { falloDesde: desde })
+      const falla = !r.red && (r.status >= 500 || (r.status === 404 && !c))
+      if (falla) {
+        const ahora = reloj()
+        const seguida = rec.falloDesde != null && falloReciente(rec, ahora)
+        cambiarPendiente(token, { falloDesde: seguida ? rec.falloDesde : ahora, ultimoFallo: ahora })
+      } else if ((r.red || r.status < 300 || c) && rec.falloDesde != null) olvidarFallas(token)
     }
+    const falloReciente = (rec, ahora) => rec.ultimoFallo != null && ahora >= rec.ultimoFallo &&
+      ahora - rec.ultimoFallo <= HUECO_FALLA_MS
+    const olvidarFallas = (token) => cambiarPendiente(token, { falloDesde: null, ultimoFallo: null })
 
     async function aplicarEnEspera(token, r) {
       const rec = pendiente()
@@ -534,9 +590,11 @@
       }
       const aviso = r.cuerpo.aviso || null
       const error = r.cuerpo.error || null
-      if (c.estado !== 'descartado' && c.registrado_en) {
+      if (c.estado !== 'descartado' && (c.registrado_en || yaEsta(c.id))) {
         if (!quitarPendiente(token)) return
-        quitarSinRegistrar(c.id)
+        // Ya cargada y sin avisar al servidor: procesar() le avisa.
+        if (registrableEnServidor(c)) guardarSinRegistrar(c)
+        else quitarSinRegistrar(c.id)
         if (yaEsta(c.id)) marcarVerificada(c)
         decir(c.id, yaEsta(c.id) ? TEXTOS.yaEstaba : TEXTOS.enOtro, true)
         cambio({ datos: true })
@@ -573,17 +631,30 @@
       cambio()
     }
 
+    // La espera recién enlazada con lo que trajo la lista. Un cerrado sin verificar
+    // se verifica: la lista no trae el aviso de que quizás se pueda pagar.
+    async function resolverEnlazado(token, c) {
+      if (abierto(c) || c.estado === 'acreditado') await aplicarEnEspera(token, { status: 200, cuerpo: { cobro: c } })
+      else await consultarEspera(token, 'verificar')
+    }
+    const esEsta = (token) => { const r = pendiente(); return r && r.token === token ? r : null }
+    // Busca el cobro de una espera sin id. -> { cobros, rec } con la espera como quedó
+    async function buscarElDeLaEspera(token) {
+      const cobros = await listarAhora((r) => anotarServidor(token, r))
+      let rec = esEsta(token)
+      if (rec && !rec.id && cobros) {
+        const c = buscarCreado(cobros, rec, yaEsta) // por si esa lista llegó tarde y no se guardó
+        if (c) rec = enlazar(token, c)
+      }
+      if (rec && rec.id) await resolverEnlazado(token, (cobros && cobros.find((x) => x.id === rec.id)) || rec.cobro)
+      return { cobros, rec }
+    }
+
     // Sin id: se perdió la respuesta de crear. No se vuelve a crear.
     async function recuperar(token) {
-      const cobros = await listarAhora((r) => anotarServidor(token, r))
-      const rec = pendiente()
-      if (!rec || rec.token !== token || rec.id) return
-      const c = cobros && buscarCreado(cobros, rec, yaEsta)
-      if (c) {
-        anotarApartado(cambiarPendiente(token, { id: c.id, cobro: c, fase: 'esperando' }))
-        await aplicarEnEspera(token, { status: 200, cuerpo: { cobro: c } })
-        return
-      }
+      const { cobros, rec } = await buscarElDeLaEspera(token)
+      if (!rec || rec.id) return
+      if (yaCargada(rec)) { terminarYaCargada(token); return }
       const sinRastro = !!cobros && reloj() - rec.ts >= GRACIA_MS
       cambiarPendiente(token, { falla: true, sinRastro, error: sinRastro ? TEXTOS.sinRastro : TEXTOS.sePerdio })
       cambio()
@@ -627,12 +698,15 @@
         if (!creando && reloj() - rec.ts >= GRACIA_MS && devolver(rec.token)) cambio({ ticket: true })
         return Promise.resolve()
       }
-      if (!deps.online() && rec.falloDesde != null) { cambiarPendiente(rec.token, { falloDesde: null }); cambio() }
+      if (yaCargada(rec)) { terminarYaCargada(rec.token); return Promise.resolve() }
+      if (!deps.online() && rec.falloDesde != null) { olvidarFallas(rec.token); cambio() }
       if (!puede()) return Promise.resolve()
       return enSerie(async () => {
         const r = pendiente()
         if (!r || r.token !== rec.token) return
         if (!r.id) { await recuperar(r.token); return }
+        // Pagado según la lista de la que se tomó: no hace falta preguntar de nuevo.
+        if (r.cobro && r.cobro.estado === 'acreditado') { await resolverEnlazado(r.token, r.cobro); return }
         if (r.cobro && r.cobro.estado === 'creando') {
           // Verificar un 'creando' repite el pedido de la order: solo, se lee.
           let respuesta = null
@@ -673,25 +747,49 @@
     const esperaVisible = () => { const r = pendiente(); return !!r && !r.apartado }
     // Quitar una espera que no se va a poder resolver. Si después aparece ese
     // cobro pagado, no se registra solo: la venta quizás se cobró de otra forma.
+    // Antes de devolver la venta se comprueba que no esté vendida ni registrándose:
+    // sin id, primero la lista (un cobro sin registrar la espera lo toma) y después
+    // las ventas al día (quien registra las sube antes de avisar al servidor).
+    // -> Promise<boolean> (true solo si la venta volvió)
     function abandonar() {
-      const rec = pendiente()
-      if (!rec || !(rec.sinRastro || rec.noEncontrado)) return false
-      soltar(rec)
-      if (!devolver(rec.token)) return false
-      cambio({ ticket: true })
-      return true
+      const inicial = pendiente()
+      if (!inicial || !(inicial.sinRastro || inicial.noEncontrado)) return Promise.resolve(false)
+      const { token } = inicial
+      return enSerie(async () => {
+        let rec = esEsta(token)
+        if (!rec) return false
+        if (!rec.id) {
+          if (!puede()) return false
+          const b = await buscarElDeLaEspera(token)
+          if (!b.cobros || !b.rec || b.rec.id) return false
+          let alDia = false
+          try { alDia = (await deps.sincronizar()) === true } catch (e) { alDia = false }
+          if (!alDia) return false
+        }
+        rec = esEsta(token)
+        if (!rec) return false
+        if (yaCargada(rec)) { terminarYaCargada(token); return false }
+        if (!(rec.sinRastro || rec.noEncontrado)) return false
+        soltar(rec)
+        if (!devolver(token)) return false
+        cambio({ ticket: true })
+        return true
+      }, { deUsuario: true })
     }
 
     // Nuestro servidor dejó de atender esta espera (las funciones no están o fallan
     // siempre): se puede quitar para no trabar la caja ni su cierre.
     function puedeQuitar() {
       const rec = pendiente()
+      // 10 minutos entre la primera y la última falla seguida, y la última reciente.
       return !!rec && rec.fase !== 'preparando' && deps.online() && rec.falloDesde != null &&
-        reloj() - rec.falloDesde >= FALLA_SERVIDOR_MS
+        falloReciente(rec, reloj()) && rec.ultimoFallo - rec.falloDesde >= FALLA_SERVIDOR_MS
     }
     function quitarEspera() {
       const rec = pendiente()
-      if (!puedeQuitar() || !soltarFijo(rec) || !devolver(rec.token)) return false
+      if (!puedeQuitar()) return false
+      if (yaCargada(rec)) { terminarYaCargada(rec.token); return false }
+      if (!soltarFijo(rec) || !devolver(rec.token)) return false
       cambio({ ticket: true })
       return true
     }
@@ -757,7 +855,9 @@
         devolver(token)
         return { tipo: 'frenado', cobros: frenos, adoptable }
       }
-      const listo = cambiarPendiente(token, { fase: 'creando', previos: cobros.map((c) => c.id), ts: reloj() })
+      // Lo que ya existía: lo listado y los cobros cargados hace poco (registrados no se listan).
+      const cargados = deps.movimientos().filter((m) => m.mpCobro && Date.parse(m.ts) >= reloj() - MARGEN_RELOJ_MS).map((m) => m.mpCobro)
+      const listo = cambiarPendiente(token, { fase: 'creando', previos: cobros.map((c) => c.id).concat(cargados), ts: reloj() })
       if (!listo) return { tipo: 'ocupado', error: TEXTOS.yaHayEspera }
       cambio()
       const r = await pedir('crear', datos)

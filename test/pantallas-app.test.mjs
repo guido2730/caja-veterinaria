@@ -5,7 +5,7 @@ import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
 
-import { abrirApp, almacen, cobrosFalsos, scriptDeApp } from './app-sandbox.mjs'
+import { abrirApp, almacen, cobrosFalsos, locksCompartidos, scriptDeApp } from './app-sandbox.mjs'
 
 const HTML = readFileSync(new URL('../index.html', import.meta.url), 'utf8')
 const UUID = (n) => `0f8b3c2e-5d4a-4b6c-9e1f-${String(n).padStart(12, '0')}`
@@ -509,6 +509,90 @@ test('se pierde la respuesta de crear: no se crea otro y se recupera', async () 
   assert.equal(pend(app).id, UUID(1))
   await app.run('mp.tick()')
   assert.equal(creados, 1)
+  app.cerrar()
+})
+
+test('crear perdido y la app reabierta con el cobro ya pagado: una venta y la pantalla queda resuelta', async () => {
+  const servidor = servidorFalso()
+  const guardado = new Map()
+  servidor.respuestas.crear = (d) => {
+    guardado.set(UUID(1), cobroAjeno(1, { dispositivo: d.dispositivo, monto: 6000, sesion_id: d.sesion_id, venta: { items: d.items, ajuste: d.ajuste, cliente: d.cliente, pagos: d.pagos } }))
+    return 'red'
+  }
+  const app = await abrir({ servidor })
+  app.run(CARRITO())
+  await app.run('mpCobrarAuto()')
+  assert.equal(pend(app).id, null)
+  app.cerrar()
+  for (const [id, c] of guardado) servidor.falso.filas.set(id, c) // recién ahora la lista lo trae
+  const otra = await reabrir(app)
+  await otra.run('mp.tick()')
+  await otra.run('mp.tick()')
+  assert.equal(otra.run('S.movements.length'), 1)
+  assert.deepEqual(stock(otra), { uni: 3, x: 1 })
+  assert.equal(pend(otra), null)
+  assert.equal(otra.run('cart.length'), 0)
+  otra.run(`view = 'vender'; render()`)
+  assert.doesNotMatch(otra.html('#app') + barra(otra), /Volver a la venta|Buscando el cobro/)
+  assert.match(barra(otra), /✓ Acreditado\. Venta registrada\./)
+  otra.cerrar()
+})
+
+test('crear perdido con dos pestañas y el motor real: una venta, el stock una vez y ninguna ofrece la venta de nuevo', async () => {
+  const servidor = servidorFalso()
+  const guardado = []
+  servidor.respuestas.crear = (d) => {
+    guardado.push(cobroAjeno(1, { dispositivo: d.dispositivo, monto: 6000, sesion_id: d.sesion_id, venta: { items: d.items, ajuste: d.ajuste, cliente: d.cliente, pagos: d.pagos } }))
+    return 'red'
+  }
+  const locks = locksCompartidos()
+  const a = await abrir({ servidor, locks })
+  a.run(CARRITO())
+  await a.run('mpCobrarAuto()')
+  assert.equal(pend(a).id, null)
+  const b = await abrirApp({ disco: a.disco, local: a.local, nube: a.nube, cobros: a.cobros, locks })
+  await asentar(b)
+  servidor.falso.filas.set(UUID(1), guardado[0])
+  await b.run('mp.refrescar()')
+  assert.equal(pend(a).id, UUID(1))
+  await Promise.all([a.run('mp.tick()'), b.run('mp.tick()')])
+  await new Promise((r) => setTimeout(r, 40))
+  await a.run('mp.tick()')
+  await b.run('mp.tick()')
+  await a.run('sync(true)')
+  await b.run('sync(true)')
+  assert.equal([...a.nube.tablas.get('prueba_movements').keys()].filter((k) => k.startsWith('mp-')).length, 1)
+  assert.equal(a.nube.tablas.get('prueba_products').get('uni').data.stock, 3)
+  assert.equal(pend(a), null)
+  assert.equal(a.run('cart.length') + b.run('cart.length'), 0)
+  assert.doesNotMatch(barra(a) + barra(b), /Volver a la venta|Venta sin cobrar/)
+  a.cerrar()
+  b.cerrar()
+})
+
+test('"Volver a la venta" sincroniza antes: la venta que registró otro dispositivo no vuelve al ticket', async () => {
+  const servidor = servidorFalso()
+  let pedido = null
+  servidor.respuestas.crear = (d) => { pedido = d; return 'red' }
+  const app = await abrir({ servidor })
+  app.run(CARRITO())
+  await app.run('mpCobrarAuto()')
+  const rec = pend(app)
+  rec.ts -= 61 * 1000
+  app.local.setItem('caja_mp_pendiente', JSON.stringify(rec))
+  await app.run('mp.tick()')
+  assert.match(app.html('#app'), />Volver a la venta</)
+  // otro dispositivo lo registró y lo subió: ya no está en la lista
+  const c = cobroAjeno(1, { sesion_id: pedido.sesion_id, venta: { items: pedido.items, ajuste: pedido.ajuste, cliente: pedido.cliente, pagos: pedido.pagos } })
+  app.ctx.__c = c
+  const movs = json(app, `CobroMP.movimientosDeCobro(__c, new Date().toISOString(), 's1')`)
+  app.nube.tablas.get('prueba_movements') || app.nube.tablas.set('prueba_movements', new Map())
+  for (const m of movs) app.nube.tablas.get('prueba_movements').set(m.id, { id: m.id, data: m, updated_at: new Date().toISOString() })
+  await app.run('mpAbandonar()')
+  assert.equal(pend(app), null)
+  assert.equal(app.run('cart.length'), 0)
+  assert.equal(app.run('S.movements.length'), 1)
+  assert.match(barra(app), /ya está registrada/i)
   app.cerrar()
 })
 

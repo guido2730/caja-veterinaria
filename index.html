@@ -2190,6 +2190,7 @@ try{
     registrar: registrarCobro,
     movimientos: () => S.movements,
     sesiones: () => S.sessions,
+    sincronizar: syncEspera,
     dispositivo: mpDispositivo,
     almacen: localStorage,
     online: () => navigator.onLine,
@@ -2372,7 +2373,10 @@ function mpQuitarEspera(){
 }
 function mpAbandonar(){
   if(!confirm('Antes de cobrarla de otra forma, revisá en la actividad de Mercado Pago y en las ventas que no se haya pagado. ¿Volver a la venta?')) return;
-  mp.abandonar();
+  return mp.abandonar().then(volvio => {
+    const r = mp.pendiente();
+    if(!volvio && r && (r.sinRastro || r.noEncontrado)) alert('No se pudo comprobar si esa venta ya se cobró (hace falta consultar los cobros y sincronizar). Revisá internet y probá de nuevo.');
+  });
 }
 function mpVerEspera(){ mp.volver(); view = 'vender'; render(); }
 

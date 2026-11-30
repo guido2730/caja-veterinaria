@@ -45,6 +45,7 @@ function mundo({ servidor = {}, registrar, almacen, sesiones, movimientos = [] }
     online: true, sesion: true, ahora: 1_000_000, movimientos,
     sesiones: sesiones || [{ id: 's1', openedAt: 'x' }],
     carrito: null, config: { status: 200, cuerpo: { cuentas: CUENTAS } },
+    sincroniza: true, sincronizaciones: 0, alSincronizar: null,
     almacen: almacen || { m, getItem: (k) => (m.has(k) ? m.get(k) : null), setItem: (k, v) => m.set(k, String(v)), removeItem: (k) => m.delete(k) },
     resultado: registrar || (() => ({ resultado: 'registrado', avisado: true, guardado: true })),
   }
@@ -65,6 +66,7 @@ function mundo({ servidor = {}, registrar, almacen, sesiones, movimientos = [] }
       return r
     },
     movimientos: () => w.movimientos,
+    async sincronizar() { w.sincronizaciones++; if (w.alSincronizar) await w.alSincronizar(); return w.sincroniza },
     sesiones: () => w.sesiones,
     dispositivo: () => DISP,
     almacen: w.almacen,
@@ -323,11 +325,11 @@ test('recuperar: si el cobro encontrado ya está pagado, se registra', async () 
 test('recuperar: sin rastro, "Volver a la venta" recién después de un minuto; el cobro que aparezca después no se registra solo', async () => {
   const w = mundo({ servidor: { crear: { red: true } } })
   await w.cobrar()
-  assert.equal(w.f.abandonar(), false)
+  assert.equal(await w.f.abandonar(), false)
   w.ahora += 61_000
   await w.f.tick()
   assert.equal(w.pend().sinRastro, true)
-  assert.equal(w.f.abandonar(), true)
+  assert.equal(await w.f.abandonar(), true)
   assert.deepEqual(w.carrito, TICKET())
   w.servidor.listar = lista(pagado())
   await w.f.refrescar()
@@ -341,7 +343,7 @@ test('después de "Volver a la venta", un cobro nuevo de la misma venta se regis
   await w.cobrar()
   w.ahora += 61_000
   await w.f.tick()
-  assert.equal(w.f.abandonar(), true)
+  assert.equal(await w.f.abandonar(), true)
   w.carrito = null
   assert.equal((await w.cobrar()).tipo, 'esperando')
   w.servidor.verificar = ok(pagado({ id: UUID(2) }))
@@ -373,7 +375,7 @@ test('recuperar: si listar no responde no se ofrece volver a la venta', async ()
   w.ahora += 120_000
   await w.f.tick()
   assert.notEqual(w.pend().sinRastro, true)
-  assert.equal(w.f.abandonar(), false)
+  assert.equal(await w.f.abandonar(), false)
 })
 
 // ---------------------------------------------------------------------------
@@ -508,14 +510,14 @@ test('el servidor ya no conoce el cobro: se puede quitar la espera', async () =>
   const w = await esperando({ servidor: { verificar: { status: 404, cuerpo: { cobro: null, error: 'No se encontró ese cobro.' } } } })
   await w.f.tick()
   assert.ok(w.pend())
-  assert.equal(w.f.abandonar(), true)
+  assert.equal(await w.f.abandonar(), true)
   assert.deepEqual(w.carrito, TICKET())
 })
 
 test('funciones no instaladas (404 sin cobro): la espera sigue y no se ofrece quitarla, sí apartarla', async () => {
   const w = await esperando({ servidor: { verificar: { status: 404, cuerpo: { message: 'Requested function was not found' } } } })
   await w.f.tick()
-  assert.equal(w.f.abandonar(), false)
+  assert.equal(await w.f.abandonar(), false)
   assert.equal(w.f.apartar(), true)
 })
 
@@ -1062,7 +1064,7 @@ test('apartado sin id (creando) que aparece más tarde ya pagado: no se registra
     if (abandonarAntes) {
       w.ahora += 61_000
       await w.f.tick()
-      assert.equal(w.f.abandonar(), true)
+      assert.equal(await w.f.abandonar(), true)
     }
     w.servidor.listar = lista(pagado())
     await w.f.tick()
@@ -1094,7 +1096,7 @@ test('apartado, soltado y adoptado por un 409: sigue sin registrarse solo', asyn
   w.f.apartar()
   w.ahora += 61_000
   await w.f.tick()
-  assert.equal(w.f.abandonar(), true)
+  assert.equal(await w.f.abandonar(), true)
   assert.equal((await w.cobrar()).adoptable, UUID(1))
   assert.equal(w.f.adoptar(UUID(1)), true)
   w.servidor.verificar = ok(pagado())
@@ -1139,7 +1141,11 @@ test('un cobro común que no se registra solo no lleva la explicación de aparta
 // ---------------------------------------------------------------------------
 const NO_INSTALADA = { status: 404, cuerpo: { message: 'Requested function was not found' } }
 const MIN = 60_000
-const consultarA = async (w, minutos, f = w.f) => { w.ahora += minutos * MIN; await f.tick() }
+// Deja pasar `minutos` consultando una vez por minuto (0: una consulta ahora).
+const consultarA = async (w, minutos, f = w.f) => {
+  if (!minutos) await f.tick()
+  for (let i = 0; i < minutos; i++) { w.ahora += MIN; await f.tick() }
+}
 
 for (const [nombre, falla] of [['404 sin cobro', NO_INSTALADA], ['500 sin cuerpo', { status: 500, cuerpo: null }],
   ['502 con el cobro', { status: 502, cuerpo: { cobro: cobro(), error: 'Mercado Pago no respondió.' } }]]) {
@@ -1203,9 +1209,283 @@ test('quitar la espera: el comienzo de la falla sobrevive a recargar', async () 
   const w = await esperando({ servidor: { verificar: NO_INSTALADA } })
   w.servidor.listar = NO_INSTALADA
   await consultarA(w, 0)
+  await consultarA(w, 6)
   const f2 = Flujo.crearFlujo(w.deps())
-  await consultarA(w, 10, f2)
+  await consultarA(w, 4, f2)
   assert.equal(f2.puedeQuitar(), true)
+})
+
+test('quitar la espera: el tiempo sin consultar (app cerrada, sin sesión, dormido) no cuenta como falla', async () => {
+  const w = await esperando({ servidor: { verificar: { status: 502, cuerpo: { cobro: cobro(), error: 'x' } } } })
+  await consultarA(w, 0)
+  w.ahora += 12 * 60 * MIN
+  const f2 = Flujo.crearFlujo(w.deps())
+  assert.equal(f2.puedeQuitar(), false, 'antes de consultar nada')
+  assert.equal(f2.quitarEspera(), false)
+  await consultarA(w, 0, f2)
+  assert.equal(f2.puedeQuitar(), false, 'la cuenta empieza de nuevo')
+  await consultarA(w, 9, f2)
+  assert.equal(f2.puedeQuitar(), false)
+  await consultarA(w, 1, f2)
+  assert.equal(f2.puedeQuitar(), true)
+})
+
+test('quitar la espera: un hueco de más de 2 minutos reinicia la cuenta, y hace falta una falla reciente', async () => {
+  const w = await esperando({ servidor: { verificar: NO_INSTALADA } })
+  await consultarA(w, 0)
+  await consultarA(w, 9)
+  w.sesion = false
+  await consultarA(w, 3)
+  w.sesion = true
+  await consultarA(w, 1)
+  assert.equal(w.f.puedeQuitar(), false)
+  await consultarA(w, 10)
+  assert.equal(w.f.puedeQuitar(), true)
+  w.ahora += 2 * MIN
+  assert.equal(w.f.puedeQuitar(), true)
+  w.ahora += 1000
+  assert.equal(w.f.puedeQuitar(), false, 'la última falla ya es vieja')
+  w.ahora -= 20 * MIN
+  assert.equal(w.f.puedeQuitar(), false, 'el reloj hacia atrás tampoco')
+})
+
+// ---------------------------------------------------------------------------
+// Una espera sin id y su cobro son una sola cosa
+// ---------------------------------------------------------------------------
+// Se perdió la respuesta de crear y la lista todavía no lo traía.
+async function sinId(extra = {}) {
+  const w = mundo({ servidor: { crear: { red: true } }, ...extra })
+  await w.f.cargarEstado()
+  await w.cobrar()
+  w.ahora += 61_000
+  await w.f.tick()
+  assert.equal(w.pend().id, null)
+  assert.equal(w.pend().sinRastro, true)
+  return w
+}
+const cargarVenta = (w, c = pagado(), ts = w.ahora) =>
+  w.movimientos.push(...Reglas.movimientosDeCobro(c, new Date(ts).toISOString(), 's1'))
+const aparecePagado = (w, c = pagado()) => { w.servidor.listar = lista(c); w.servidor.verificar = ok(c) }
+const resuelta = (w) => {
+  assert.equal(w.registros.length, 1)
+  assert.equal(w.pend(), null)
+  assert.equal(w.carrito, null, 'la venta vendida no vuelve a Vender')
+  assert.deepEqual(w.f.guardadas(), [])
+}
+
+test('sin id, al reabrir (lista y después la vuelta): la espera adopta el cobro y se resuelve', async () => {
+  const w = await sinId()
+  aparecePagado(w)
+  const f2 = Flujo.crearFlujo(w.deps())
+  await f2.cargarEstado()
+  await f2.refrescar()
+  assert.equal(w.pend().id, UUID(1), 'la adoptó antes de que nadie pueda registrarlo')
+  assert.deepEqual(f2.porRegistrar(), [], 'no se ofrece por separado')
+  assert.equal(w.registros.length, 0)
+  await f2.tick()
+  resuelta(w)
+  assert.equal(await f2.abandonar(), false)
+  assert.equal(w.carrito, null)
+})
+
+test('sin id, en una sola vuelta (consulta, lista y registro a la vez): una venta y la espera resuelta', async () => {
+  const w = await sinId()
+  aparecePagado(w)
+  w.ahora += 61_000
+  await w.f.tick()
+  await w.f.tick()
+  resuelta(w)
+})
+
+test('sin id, el cobro adoptado de la lista se resuelve aunque verificar no conteste', async () => {
+  const w = await sinId()
+  w.servidor.listar = lista(pagado())
+  w.servidor.verificar = { status: 502, cuerpo: null }
+  await w.f.refrescar()
+  await w.f.tick()
+  resuelta(w)
+})
+
+test('sin id: un cobro abierto o sin verificar adoptado de la lista sigue el camino normal', async () => {
+  const w = await sinId()
+  w.servidor.listar = lista(cobro())
+  w.servidor.verificar = ok(cobro())
+  await w.f.refrescar()
+  assert.equal(w.pend().id, UUID(1))
+  assert.notEqual(w.pend().sinRastro, true)
+  assert.equal(await w.f.abandonar(), false)
+  assert.equal(w.carrito, null)
+
+  const s = await sinId()
+  const sv = cobro({ estado: 'cancelado', sin_verificar: true })
+  s.servidor.listar = lista(sv)
+  s.servidor.verificar = ok(sv, { aviso: NO_ENCONTRADO })
+  await s.f.refrescar()
+  await s.f.tick()
+  resuelta(s)
+  assert.equal(s.f.avisos()[0].texto, NO_ENCONTRADO, 'el aviso de plata no se pierde')
+})
+
+test('sin id, con crear todavía en vuelo: la lista no lo registra por fuera de la espera', async () => {
+  const d = diferido()
+  const w = mundo({ servidor: { crear: () => d.p } })
+  await w.f.cargarEstado()
+  const creando = w.cobrar()
+  while (!w.cuantas('crear')) await vuelta()
+  aparecePagado(w)
+  w.ahora += 61_000
+  await w.f.tick()
+  assert.equal(w.registros.length, 0)
+  assert.equal(w.pend().id, UUID(1))
+  d.soltar(creado(cobro()))
+  await creando
+  await w.f.tick()
+  resuelta(w)
+})
+
+test('sin id, dos pestañas: la que lista lo adopta en la espera compartida y queda una sola venta', async () => {
+  // Entre pestañas, que no se duplique lo asegura el motor (bloqueo y marca): acá,
+  // un registrar que como él carga la venta una sola vez. Con el motor real: pantallas-app.
+  let w = null
+  w = await sinId({
+    registrar: (c) => {
+      if (!w.movimientos.some((m) => m.mpCobro === c.id)) cargarVenta(w, c)
+      return { resultado: 'ya_registrado', avisado: true }
+    },
+  })
+  aparecePagado(w)
+  const b = Flujo.crearFlujo(w.deps())
+  await b.refrescar()
+  assert.equal(w.pend().id, UUID(1), 'queda en la espera compartida')
+  assert.deepEqual(w.f.porRegistrar(), [])
+  assert.equal(await w.f.abandonar(), false)
+  await Promise.all([b.tick(), w.f.tick()])
+  await w.f.tick()
+  await b.tick()
+  assert.equal(w.movimientos.length, 1)
+  assert.equal(w.pend(), null)
+  assert.equal(w.carrito, null)
+  assert.deepEqual(w.f.guardadas(), [])
+})
+
+test('sin id, mientras se registra no se puede apartar ni volver a la venta', async () => {
+  const d = diferido()
+  const w = await sinId({ registrar: () => d.p })
+  aparecePagado(w)
+  await w.f.refrescar()
+  const t = w.f.tick()
+  for (let i = 0; i < 5; i++) await vuelta()
+  assert.equal(w.registros.length, 1)
+  assert.equal(w.f.apartar(), false)
+  assert.equal(await w.f.abandonar(), false)
+  d.soltar({ resultado: 'registrado', avisado: true, guardado: true })
+  await t
+  assert.equal(w.carrito, null)
+})
+
+test('sin id: un cobro igual que ya existía antes de crear sigue su camino y la espera no lo toma', async () => {
+  const viejo = pagado({ id: UUID(4) })
+  const w = mundo({ servidor: { listar: lista(viejo), crear: { red: true } } })
+  await w.cobrar({ otraVenta: [UUID(4)] })
+  await w.f.refrescar()
+  await w.f.tick()
+  assert.equal(w.pend().id, null)
+  assert.deepEqual(w.registros.map((r) => r.id), [UUID(4)])
+})
+
+test('sin id y apartado: al adoptarlo se respeta la marca y no se registra solo', async () => {
+  const w = await sinId()
+  w.online = false
+  assert.equal(w.f.apartar(), true)
+  w.online = true
+  aparecePagado(w)
+  await w.f.refrescar()
+  await w.f.tick()
+  await w.f.tick()
+  assert.equal(w.registros.length, 0)
+  assert.equal(w.pend(), null)
+  instrucciones(w.f.explicacion(w.f.porRegistrar()[0]))
+})
+
+test('sin id: si el cobro ya está registrado acá y el servidor lo lista, la espera termina sin devolver la venta', async () => {
+  const w = await sinId({ registrar: () => ({ resultado: 'ya_registrado', avisado: true }) })
+  cargarVenta(w)
+  aparecePagado(w, pagado({ dispositivo: DISP }))
+  await w.f.refrescar()
+  await w.f.tick()
+  assert.equal(w.pend(), null)
+  assert.equal(w.carrito, null)
+  assert.ok(w.registros.length <= 1)
+  assert.equal(w.movimientos.length, 1)
+})
+
+test('sin id: la venta ya está cargada (la registró otro dispositivo): termina sola, sin devolverla', async () => {
+  const w = await sinId()
+  cargarVenta(w)
+  await w.f.tick()
+  assert.equal(w.pend(), null)
+  assert.equal(w.carrito, null)
+  assert.match(w.f.mensajes()[0].texto, /ya está registrada/i)
+})
+
+test('"Volver a la venta" pide lista y ventas al día: lo que registró otro dispositivo no vuelve a Vender', async () => {
+  const w = await sinId()
+  w.alSincronizar = () => cargarVenta(w)
+  assert.equal(await w.f.abandonar(), false)
+  assert.equal(w.sincronizaciones, 1)
+  assert.equal(w.pend(), null)
+  assert.equal(w.carrito, null)
+  assert.match(w.f.mensajes()[0].texto, /ya está registrada/i)
+})
+
+test('"Volver a la venta": si la lista trae el cobro en ese momento, no vuelve la venta', async () => {
+  const w = await sinId()
+  aparecePagado(w)
+  assert.equal(await w.f.abandonar(), false)
+  resuelta(w)
+})
+
+test('"Volver a la venta": sin lista o sin sincronizar no se puede comprobar y la espera sigue', async () => {
+  for (const romper of [(w) => { w.servidor.listar = { red: true } }, (w) => { w.sincroniza = false }, (w) => { w.online = false }]) {
+    const w = await sinId()
+    romper(w)
+    assert.equal(await w.f.abandonar(), false)
+    assert.ok(w.pend())
+    assert.equal(w.carrito, null)
+  }
+})
+
+test('una venta igual cargada antes de crear no se confunde con la de la espera', async () => {
+  for (const [antes, registradaPor] of [[10 * MIN, 'hace rato'], [30_000, 'recién']]) {
+    const w = mundo({ servidor: { crear: { red: true } } })
+    cargarVenta(w, pagado({ id: UUID(8) }), w.ahora - antes)
+    await w.cobrar()
+    w.ahora += 61_000
+    await w.f.tick()
+    assert.ok(w.pend(), registradaPor)
+    assert.equal(await w.f.abandonar(), true, registradaPor)
+    assert.deepEqual(w.carrito, TICKET())
+  }
+})
+
+test('una venta distinta registrada después no impide volver a la venta', async () => {
+  const w = await sinId()
+  cargarVenta(w, pagado({ id: UUID(8), venta: { ...venta(), cliente: 'Otra' } }))
+  await w.f.tick()
+  assert.ok(w.pend())
+  assert.equal(await w.f.abandonar(), true)
+  assert.deepEqual(w.carrito, TICKET())
+})
+
+test('quitar la espera: si esa venta ya está registrada no se devuelve a Vender', async () => {
+  const w = await esperando({ servidor: { verificar: NO_INSTALADA } })
+  w.servidor.listar = NO_INSTALADA
+  await consultarA(w, 0)
+  await consultarA(w, 10)
+  cargarVenta(w)
+  w.f.quitarEspera()
+  assert.equal(w.pend(), null)
+  assert.equal(w.carrito, null)
 })
 
 test('quitar la espera: también sin id, cuando la lista falla en el servidor', async () => {
