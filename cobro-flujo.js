@@ -14,7 +14,7 @@
     sinRegistrar: 'caja_mp_sin_registrar', // última lista de pagados sin registrar
     guardadas: 'caja_mp_ventas_guardadas', // ventas que volvieron con otra cargada
     cuentas: 'caja_mp_cuentas', // cuentas conectadas la última vez que se supo
-    soltados: 'caja_mp_soltados', // esperas quitadas a mano: no se registran solas
+    soltados: 'caja_mp_soltados', // esperas apartadas o quitadas: no se registran solas
   })
   const ABIERTOS = ['creando', 'pendiente', 'cancelando']
   const PLAZO_MS = 30 * 1000
@@ -25,7 +25,10 @@
   const LISTA_QUIETA_MS = 60 * 1000
   // Antes de esto no se da por perdido un pedido de crear (ni un "preparando").
   const GRACIA_MS = 60 * 1000
-  const MAX_SOLTADOS = 20
+  // Alto: que un cobro apartado no vuelva a ser automático por antigüedad.
+  const MAX_SOLTADOS = 500
+  // Con internet y nuestro servidor fallando sin parar por una espera este tiempo, se puede quitar.
+  const FALLA_SERVIDOR_MS = 10 * 60 * 1000
   // El único aviso del servidor que asegura que la order existe y sigue viva
   // (resolver.js, MENSAJES.ordenViva). Solo ahí "Cancelar" sirve sobre un cerrado.
   const ORDEN_VIVA = /todavía permite pagar este cobro/i
@@ -42,6 +45,9 @@
     noDescartar: 'No se pudo descartar el cobro. Probá de nuevo.',
     registrando: 'Pago acreditado. Registrando la venta…',
     porRegistrar: 'Pago acreditado. No se registra solo: quedó en "cobros por registrar".',
+    apartadoResuelto: 'El cobro que estaba apartado no se registró solo. Mirá qué hacer en la tarjeta de ese cobro, arriba.',
+    apartado: 'Este cobro estuvo apartado: no se registra solo. Tocá "Registrar acá" si fue esta venta y no se cobró nada más. Si se cobró de otra forma, tocá "Descartar" y devolvé la plata desde Mercado Pago.',
+    apartadoSinVerificar: 'Este cobro estuvo apartado: no se registra solo. Se pidió registrarlo sin verificar y no se puede descartar. Tocá "Registrar acá" para registrar esta venta. Si ya la cargaste de otra forma, registrala igual y anulá la que cargaste de más; si el cliente pagó dos veces, la devolución se hace desde Mercado Pago.',
     enOtro: 'Ese cobro ya figura registrado desde otro dispositivo. La venta aparece cuando sincronice: no la cargues de nuevo.',
     yaEstaba: 'Esa venta ya está registrada. No la cargues de nuevo.',
     descartado: 'El cobro se descartó. La venta quedó guardada aparte: antes de cargarla, fijate que no se haya cobrado.',
@@ -294,12 +300,33 @@
     }
     const quitarAbierto = (id) => { abiertosLista = abiertosLista.filter((x) => x.id !== id) }
 
-    // --- esperas quitadas a mano ---------------------------------------------
+    // --- esperas apartadas o quitadas ------------------------------------------
+    // Sin id todavía (se perdió la respuesta de crear) se reconocen por la venta.
+    // `fijo`: apartada o quitada porque no se podía resolver; adoptarla no la borra.
     const soltados = () => leer(CLAVES.soltados, [])
-    function soltar(rec) {
-      escribir(CLAVES.soltados, soltados().concat([{ id: rec.id, datos: rec.datos, previos: rec.previos || [] }]).slice(-MAX_SOLTADOS))
+    const esEse = (s, c) => (s.id ? s.id === c.id : coincide(c, s))
+    // -> si quedó guardado en el dispositivo
+    function soltar(rec, { fijo = false } = {}) {
+      const l = soltados()
+      if (rec.id && !(CLAVES.soltados in sueltos) && l.some((s) => s.id === rec.id && (s.fijo || !fijo))) return true
+      const nuevo = rec.id ? { id: rec.id } : { id: null, datos: rec.datos, previos: rec.previos || [] }
+      if (fijo) nuevo.fijo = true
+      return escribir(CLAVES.soltados, l.concat([nuevo]).slice(-MAX_SOLTADOS))
     }
-    const fueSoltado = (c) => soltados().some((s) => (s.id ? s.id === c.id : coincide(c, s)))
+    // Para apartar o quitar: sin poder anotarlo no se hace (al recargar se registraría solo).
+    function soltarFijo(rec) {
+      if (soltar(rec, { fijo: true })) return true
+      delete sueltos[CLAVES.soltados]
+      return false
+    }
+    const fueSoltado = (c) => soltados().some((s) => esEse(s, c))
+    const fueApartado = (c) => soltados().some((s) => s.fijo && esEse(s, c))
+    // Una espera que estuvo apartada y recién ahora tiene id.
+    function anotarApartado(rec) {
+      if (rec && rec.huboApartado && rec.id) soltar({ id: rec.id }, { fijo: true })
+    }
+    // Qué hacer con un cobro por registrar que estuvo apartado; null si es otro.
+    const explicacion = (c) => (!fueApartado(c) ? null : c.sin_verificar ? TEXTOS.apartadoSinVerificar : TEXTOS.apartado)
     // Un cobro que se creó después, con la misma venta, no es el que se soltó.
     function noEsElSoltado(id) {
       const l = soltados()
@@ -336,10 +363,12 @@
       }
     }
     // Una consulta nueva (para decidir algo ahora). -> cobros | null
-    async function listarAhora() {
+    // `oir` recibe la respuesta entera.
+    async function listarAhora(oir) {
       const n = ++pedidoLista
       ultimaLista = reloj()
       const r = await pedir('listar')
+      if (oir) oir(r)
       const cobros = r.status === 200 && r.cuerpo && Array.isArray(r.cuerpo.cobros) ? r.cuerpo.cobros : null
       // Una respuesta vieja que llega tarde no pisa a una más nueva.
       if (cobros && n > listaAplicada) {
@@ -460,9 +489,12 @@
     // El pago entró: la venta deja la espera y se registra (o queda por registrar).
     async function resolverPagado(token, c) {
       guardarSinRegistrar(c)
-      if (!quitarPendiente(token)) return
+      const sacada = quitarPendiente(token)
+      if (!sacada) return
+      // Apartada alguna vez: la venta quizás ya se cobró de otra forma. La decide una persona.
+      anotarApartado({ ...sacada, id: c.id })
       if (!esAutomatico(c)) {
-        decir(c.id, TEXTOS.porRegistrar, true)
+        decir(c.id, fueApartado(c) ? TEXTOS.apartadoResuelto : TEXTOS.porRegistrar, true)
         cambio()
         return
       }
@@ -471,9 +503,25 @@
       if ((await registrar(c, {})).resultado === 'ocupado') { mensajes.delete(c.id); cambio() }
     }
 
+    // Desde cuándo nuestro servidor viene fallando con esta espera (queda guardado).
+    // Fallar es contestar 404 sin cobro o 5xx. Una respuesta buena, o quedarse sin
+    // red (se corta la continuidad), empieza la cuenta de nuevo.
+    function anotarServidor(token, r) {
+      const rec = pendiente()
+      if (!rec || rec.token !== token) return
+      const antes = rec.falloDesde == null ? null : rec.falloDesde
+      const c = r.red ? null : cobroDe(r, rec.id)
+      let desde = antes
+      if (r.red) desde = null
+      else if (r.status >= 500 || (r.status === 404 && !c)) desde = antes === null ? reloj() : antes
+      else if (r.status < 300 || c) desde = null
+      if (desde !== antes) cambiarPendiente(token, { falloDesde: desde })
+    }
+
     async function aplicarEnEspera(token, r) {
       const rec = pendiente()
       if (!rec || rec.token !== token) return
+      anotarServidor(token, r)
       const c = cobroDe(r, rec.id)
       if (!c) {
         const deLaFuncion = !!(r.cuerpo && typeof r.cuerpo.error === 'string')
@@ -527,12 +575,12 @@
 
     // Sin id: se perdió la respuesta de crear. No se vuelve a crear.
     async function recuperar(token) {
-      const cobros = await listarAhora()
+      const cobros = await listarAhora((r) => anotarServidor(token, r))
       const rec = pendiente()
       if (!rec || rec.token !== token || rec.id) return
       const c = cobros && buscarCreado(cobros, rec, yaEsta)
       if (c) {
-        cambiarPendiente(token, { id: c.id, cobro: c, fase: 'esperando' })
+        anotarApartado(cambiarPendiente(token, { id: c.id, cobro: c, fase: 'esperando' }))
         await aplicarEnEspera(token, { status: 200, cuerpo: { cobro: c } })
         return
       }
@@ -579,6 +627,7 @@
         if (!creando && reloj() - rec.ts >= GRACIA_MS && devolver(rec.token)) cambio({ ticket: true })
         return Promise.resolve()
       }
+      if (!deps.online() && rec.falloDesde != null) { cambiarPendiente(rec.token, { falloDesde: null }); cambio() }
       if (!puede()) return Promise.resolve()
       return enSerie(async () => {
         const r = pendiente()
@@ -586,10 +635,12 @@
         if (!r.id) { await recuperar(r.token); return }
         if (r.cobro && r.cobro.estado === 'creando') {
           // Verificar un 'creando' repite el pedido de la order: solo, se lee.
-          const cobros = await listarAhora()
-          if (!cobros) { cambiarPendiente(r.token, { falla: true, error: TEXTOS.sinRespuesta }); cambio(); return }
+          let respuesta = null
+          const cobros = await listarAhora((x) => { respuesta = x })
+          if (!cobros) { anotarServidor(r.token, respuesta); cambiarPendiente(r.token, { falla: true, error: TEXTOS.sinRespuesta }); cambio(); return }
           const c = cobros.find((x) => x.id === r.id)
-          if (c && c.estado === 'creando') { cambiarPendiente(r.token, { falla: false, cobro: c }); cambio(); return }
+          // Solo cuenta como buena si trae el cobro: si no, decide el verificar de abajo.
+          if (c && c.estado === 'creando') { anotarServidor(r.token, respuesta); cambiarPendiente(r.token, { falla: false, cobro: c }); cambio(); return }
           if (c) { await aplicarEnEspera(r.token, { status: 200, cuerpo: { cobro: c } }); return }
         }
         if (pendiente() && pendiente().token === r.token) await consultarEspera(r.token, 'verificar')
@@ -598,7 +649,8 @@
 
     // Dejar la espera a un lado para atender otras ventas: solo cuando algo no anda
     // (no se puede consultar, Mercado Pago se negó o no confirmó). Así la
-    // integración nunca deja al mostrador sin poder cobrar a mano.
+    // integración nunca deja al mostrador sin poder cobrar a mano. Un cobro que se
+    // apartó alguna vez no se registra solo nunca más.
     function puedeApartar() {
       const rec = pendiente()
       if (!rec || rec.apartado || rec.fase === 'preparando') return false
@@ -607,8 +659,8 @@
     }
     function apartar() {
       const rec = pendiente()
-      if (!puedeApartar()) return false
-      cambiarPendiente(rec.token, { apartado: true })
+      if (!puedeApartar() || !soltarFijo(rec)) return false
+      cambiarPendiente(rec.token, { apartado: true, huboApartado: true })
       cambio()
       return true
     }
@@ -626,6 +678,20 @@
       if (!rec || !(rec.sinRastro || rec.noEncontrado)) return false
       soltar(rec)
       if (!devolver(rec.token)) return false
+      cambio({ ticket: true })
+      return true
+    }
+
+    // Nuestro servidor dejó de atender esta espera (las funciones no están o fallan
+    // siempre): se puede quitar para no trabar la caja ni su cierre.
+    function puedeQuitar() {
+      const rec = pendiente()
+      return !!rec && rec.fase !== 'preparando' && deps.online() && rec.falloDesde != null &&
+        reloj() - rec.falloDesde >= FALLA_SERVIDOR_MS
+    }
+    function quitarEspera() {
+      const rec = pendiente()
+      if (!puedeQuitar() || !soltarFijo(rec) || !devolver(rec.token)) return false
       cambio({ ticket: true })
       return true
     }
@@ -648,7 +714,7 @@
       const { cobro, ...resto } = intento
       const rec = { ...resto, token: nuevoToken(), fase: 'esperando', id, cobro, ts: reloj(), previos: [] }
       if (!escribir(CLAVES.pendiente, rec)) { delete sueltos[CLAVES.pendiente]; return false }
-      escribir(CLAVES.soltados, soltados().filter((s) => (s.id ? s.id !== id : !coincide(cobro, s))))
+      escribir(CLAVES.soltados, soltados().filter((s) => s.fijo || !esEse(s, cobro)))
       intento = null
       deps.ticket.vaciar()
       cambio({ ticket: true })
@@ -697,8 +763,10 @@
       const r = await pedir('crear', datos)
       const c = cobroDe(r)
       if ((r.status === 200 || r.status === 201) && c && c.id) {
-        noEsElSoltado(c.id)
-        cambiarPendiente(token, { id: c.id, cobro: c, fase: 'esperando' })
+        const actual = cambiarPendiente(token, { id: c.id, cobro: c, fase: 'esperando' })
+        // Apartada mientras se creaba: este mismo cobro es el apartado.
+        if (actual && actual.huboApartado) anotarApartado(actual)
+        else if (actual) noEsElSoltado(c.id)
         await aplicarEnEspera(token, r)
         return { tipo: pendiente() ? 'esperando' : 'resuelto' }
       }
@@ -854,6 +922,7 @@
     return {
       cargarEstado, estado: () => estado, conectada, opciones, refrescar, tick,
       cobrar, adoptar, pendiente, esperaVisible, puedeApartar, apartar, volver, abandonar,
+      puedeQuitar, quitarEspera, explicacion,
       verificar: () => accionEspera('verificar'),
       cancelar: () => accionEspera('cancelar'),
       sinVerificar: () => accionEspera('sin_verificar'),

@@ -2335,7 +2335,8 @@ function mpEsperaBotones({r, estado}){
   return boton('Verificar', 'mp.verificar()', false, 'b')
     + (r.id ? boton('Cancelar cobro', 'mp.cancelar()', estado==='cancelando') + boton('Registrar sin verificar', 'mpRegistrarSinVerificar()') : '')
     + (r.sinRastro || r.noEncontrado ? boton('Volver a la venta', 'mpAbandonar()') : '')
-    + (mp.puedeApartar() ? boton('Dejar en espera y vender a mano', 'mpApartar()') : '');
+    + (mp.puedeQuitar() && !(r.sinRastro || r.noEncontrado) ? boton('Quitar la espera', 'mpQuitarEspera()') : '')
+    + (mp.puedeApartar() ? boton('Atender otra venta (este cobro sigue en espera)', 'mpApartar()') : '');
 }
 function mpEsperaHtml(){
   const d = mpEsperaDatos(), r = d.r, via = r.datos.via, cuenta = r.datos.cuenta;
@@ -2362,8 +2363,12 @@ function mpRegistrarSinVerificar(){
   return mp.sinVerificar();
 }
 function mpApartar(){
-  if(!confirm('Es para atender OTRAS ventas. El cobro queda en espera: si el pago entra, esa venta se registra sola, así que no la vuelvas a cargar. ¿Seguir?')) return;
-  mp.apartar();
+  if(!confirm('Es para atender a OTRO cliente: este cobro sigue en espera.\n\nSi se paga, NO se registra solo: vas a tener que tocar "Registrar acá".\n\nSi a este cliente le vas a cobrar de otra forma, usá "Cancelar cobro" o "Registrar sin verificar": nunca cargues una venta manual nueva.\n\n¿Seguir?')) return;
+  if(!mp.apartar() && mp.esperaVisible()) alert('No se pudo dejar el cobro a un lado. Probá "Verificar" y volvé a intentar.');
+}
+function mpQuitarEspera(){
+  if(!confirm('⚠ Quitar la espera NO cancela el cobro: el cliente todavía podría pagarlo.\n\nAntes de cobrar de otra forma, revisá en Mercado Pago que no se haya pagado. Si se paga después, no se registra solo.\n\n¿Quitar la espera igual?')) return;
+  mp.quitarEspera();
 }
 function mpAbandonar(){
   if(!confirm('Antes de cobrarla de otra forma, revisá en la actividad de Mercado Pago y en las ventas que no se haya pagado. ¿Volver a la venta?')) return;
@@ -2390,7 +2395,7 @@ function mpBarraHtml(){
   });
   mp.porRegistrar().forEach(c => {
     const id = mpId(c.id), quieto = mp.ocupado(c.id), u = mp.ultimo(c.id);
-    out += caja(c.estado==='acreditado' ? 'Cobro pagado sin registrar' : 'Venta sin verificar que falta registrar', mpDescripcion(c) + linea(mp.nota(c.id)),
+    out += caja(c.estado==='acreditado' ? 'Cobro pagado sin registrar' : 'Venta sin verificar que falta registrar', mpDescripcion(c) + linea(mp.explicacion(c), 'out') + linea(mp.nota(c.id)),
       (u && u.resultado==='revisar' ? mpBoton('Revisar', `mpRevisar('${id}')`, quieto, 'b') : mpBoton('Registrar acá', `mpRegistrarAca('${id}')`, quieto, 'b'))
       + (c.sin_verificar ? '' : mpBoton('Descartar', `mpDescartar('${id}')`, quieto, 'd')), true);
   });

@@ -972,6 +972,264 @@ test('recuperar compara contra la venta como la guarda el servidor (normalizarVe
 })
 
 // ---------------------------------------------------------------------------
+// Un cobro que se apartó alguna vez no se registra solo nunca
+// ---------------------------------------------------------------------------
+const sinSolos = async (w, f = w.f) => {
+  await f.tick()
+  w.ahora += 61_000
+  await f.refrescar()
+  await f.tick()
+  assert.equal(w.registros.length, 0, 'no se registra solo')
+}
+const instrucciones = (texto) => {
+  for (const parte of [/Registrar acá/, /fue esta venta y no se cobró nada más/, /Descartar/, /se cobró de otra forma/, /Mercado Pago/]) {
+    assert.match(texto, parte)
+  }
+}
+// Una espera apartada porque la consulta no responde.
+async function apartada(servidor = {}) {
+  const w = await esperando({ servidor: { verificar: { red: true }, ...servidor } })
+  await w.f.tick()
+  assert.equal(w.f.apartar(), true)
+  return w
+}
+
+test('apartado y después pagado: no se registra, queda "por registrar" con instrucciones', async () => {
+  const w = await apartada()
+  w.servidor.verificar = ok(pagado())
+  w.servidor.listar = lista(pagado())
+  await w.f.tick()
+  assert.equal(w.pend(), null)
+  assert.match(w.f.mensajes()[0].texto, /no se registró solo/i)
+  await sinSolos(w)
+  assert.deepEqual(w.f.porRegistrar().map((c) => c.id), [UUID(1)])
+  instrucciones(w.f.explicacion(w.f.porRegistrar()[0]))
+})
+
+test('apartado mientras el posnet cancelaba y después pagado: tampoco se registra', async () => {
+  const w = await esperando({ servidor: { cancelar: ok(cobro({ via: 'point', estado: 'cancelando' })) } })
+  await w.f.cancelar()
+  assert.equal(w.f.apartar(), true)
+  w.servidor.verificar = ok(pagado({ via: 'point' }))
+  w.servidor.listar = lista(pagado({ via: 'point' }))
+  await w.f.tick()
+  await sinSolos(w)
+  assert.equal(w.f.porRegistrar().length, 1)
+  instrucciones(w.f.explicacion(w.f.porRegistrar()[0]))
+})
+
+test('apartado y vuelto a la espera con "Volver a la espera": sigue sin registrarse solo', async () => {
+  const w = await apartada()
+  w.f.volver()
+  w.servidor.verificar = ok(pagado())
+  w.servidor.listar = lista(pagado())
+  await w.f.verificar()
+  await sinSolos(w)
+})
+
+test('apartado: después de recargar no se registra solo, ni por la consulta ni por la lista', async () => {
+  const w = await apartada()
+  w.servidor.verificar = ok(pagado())
+  w.servidor.listar = lista(pagado())
+  const f2 = Flujo.crearFlujo(w.deps())
+  await f2.tick()
+  await sinSolos(w, f2)
+
+  const l = await apartada()
+  l.almacen.removeItem('caja_mp_pendiente') // la espera ya no está: solo llega por la lista
+  l.servidor.listar = lista(pagado())
+  await sinSolos(l, Flujo.crearFlujo(l.deps()))
+})
+
+test('apartado en una pestaña: otra pestaña que ya estaba consultando tampoco lo registra', async () => {
+  const w = await apartada()
+  const d = diferido()
+  const otra = Flujo.crearFlujo(w.deps())
+  w.servidor.verificar = () => d.p
+  const t = otra.tick()
+  await vuelta()
+  d.soltar(ok(pagado()))
+  w.servidor.listar = lista(pagado())
+  await t
+  await sinSolos(w, otra)
+})
+
+test('apartado sin id (creando) que aparece más tarde ya pagado: no se registra solo', async () => {
+  for (const abandonarAntes of [false, true]) {
+    const w = mundo({ servidor: { crear: { red: true } } })
+    await w.cobrar()
+    assert.equal(w.f.apartar(), true)
+    if (abandonarAntes) {
+      w.ahora += 61_000
+      await w.f.tick()
+      assert.equal(w.f.abandonar(), true)
+    }
+    w.servidor.listar = lista(pagado())
+    await w.f.tick()
+    await sinSolos(w)
+    assert.equal(w.f.porRegistrar().length, 1)
+    instrucciones(w.f.explicacion(w.f.porRegistrar()[0]))
+  }
+})
+
+test('apartado mientras crear estaba en vuelo: el 201 no le devuelve el registro automático', async () => {
+  const d = diferido()
+  const w = mundo({ servidor: { crear: () => d.p } })
+  const creando = w.cobrar()
+  while (!w.cuantas('crear')) await vuelta()
+  w.online = false
+  assert.equal(w.f.apartar(), true)
+  w.online = true
+  d.soltar(creado(cobro()))
+  await creando
+  w.servidor.verificar = ok(pagado())
+  w.servidor.listar = lista(pagado())
+  await w.f.tick()
+  await sinSolos(w)
+})
+
+test('apartado, soltado y adoptado por un 409: sigue sin registrarse solo', async () => {
+  const w = mundo({ servidor: { crear: [{ red: true }, { status: 409, cuerpo: { cobro: cobro(), error: 'Ya hay uno.' } }] } })
+  await w.cobrar()
+  w.f.apartar()
+  w.ahora += 61_000
+  await w.f.tick()
+  assert.equal(w.f.abandonar(), true)
+  assert.equal((await w.cobrar()).adoptable, UUID(1))
+  assert.equal(w.f.adoptar(UUID(1)), true)
+  w.servidor.verificar = ok(pagado())
+  w.servidor.listar = lista(pagado())
+  await w.f.verificar()
+  await sinSolos(w)
+})
+
+test('apartado y "Registrar sin verificar": no se registra solo y no se puede descartar', async () => {
+  const sv = cobro({ estado: 'cancelado', sin_verificar: true })
+  const w = await apartada({ sin_verificar: ok(sv) })
+  w.servidor.listar = lista(sv)
+  await w.f.sinVerificar()
+  await sinSolos(w)
+  const texto = w.f.explicacion(w.f.porRegistrar()[0])
+  assert.match(texto, /Registrar acá/)
+  assert.match(texto, /sin verificar y no se puede descartar/)
+  assert.match(texto, /Mercado Pago/)
+  assert.doesNotMatch(texto, /tocá "Descartar"/i)
+  assert.equal(await w.f.descartar(UUID(1)), false)
+  await w.f.registrarAca(UUID(1))
+  assert.equal(w.registros.length, 1, 'a mano sí se puede')
+})
+
+test('apartar: si no se puede dejar anotado, no se aparta', async () => {
+  const w = await esperando({ servidor: { verificar: { red: true } } })
+  await w.f.tick()
+  const guardar = w.almacen.setItem
+  w.almacen.setItem = (k, v) => { if (k === 'caja_mp_soltados') throw new Error('lleno'); guardar(k, v) }
+  assert.equal(w.f.apartar(), false)
+  assert.equal(w.f.esperaVisible(), true)
+})
+
+test('un cobro común que no se registra solo no lleva la explicación de apartado', async () => {
+  const w = mundo({ servidor: { listar: lista(pagado({ dispositivo: 'otro' })) } })
+  await w.f.refrescar()
+  assert.equal(w.f.explicacion(w.f.porRegistrar()[0]), null)
+})
+
+// ---------------------------------------------------------------------------
+// Una espera que nuestro servidor ya no atiende se puede quitar
+// ---------------------------------------------------------------------------
+const NO_INSTALADA = { status: 404, cuerpo: { message: 'Requested function was not found' } }
+const MIN = 60_000
+const consultarA = async (w, minutos, f = w.f) => { w.ahora += minutos * MIN; await f.tick() }
+
+for (const [nombre, falla] of [['404 sin cobro', NO_INSTALADA], ['500 sin cuerpo', { status: 500, cuerpo: null }],
+  ['502 con el cobro', { status: 502, cuerpo: { cobro: cobro(), error: 'Mercado Pago no respondió.' } }]]) {
+  test(`quitar la espera: recién tras 10 minutos seguidos de ${nombre}; después se puede cerrar y no se registra solo`, async () => {
+    const w = await esperando({ servidor: { verificar: falla } })
+    w.servidor.listar = falla
+    await consultarA(w, 0)
+    await consultarA(w, 9)
+    assert.equal(w.f.puedeQuitar(), false)
+    assert.equal(w.f.quitarEspera(), false)
+    await consultarA(w, 1)
+    assert.equal(w.f.puedeQuitar(), true)
+    assert.ok((await w.f.revisarCierre('s1')).bloqueo, 'mientras está la espera no se cierra')
+    assert.equal(w.f.quitarEspera(), true)
+    assert.equal(w.pend(), null)
+    assert.deepEqual(w.carrito, TICKET())
+    assert.equal((await w.f.revisarCierre('s1')).bloqueo, null)
+    w.servidor.listar = lista(pagado())
+    await sinSolos(w)
+    instrucciones(w.f.explicacion(w.f.porRegistrar()[0]))
+  })
+}
+
+test('quitar la espera: sin internet o sin red no se ofrece nunca, y cortan la cuenta', async () => {
+  const w = await esperando({ servidor: { verificar: { red: true } } })
+  await consultarA(w, 0)
+  await consultarA(w, 60)
+  assert.equal(w.f.puedeQuitar(), false)
+
+  w.servidor.verificar = NO_INSTALADA
+  await consultarA(w, 0)
+  w.online = false
+  await consultarA(w, 30)
+  assert.equal(w.f.puedeQuitar(), false)
+  w.online = true
+  await consultarA(w, 0)
+  assert.equal(w.f.puedeQuitar(), false, 'la cuenta empieza de nuevo')
+  await consultarA(w, 10)
+  assert.equal(w.f.puedeQuitar(), true)
+  w.online = false
+  assert.equal(w.f.puedeQuitar(), false)
+})
+
+test('quitar la espera: cualquier respuesta buena reinicia la cuenta', async () => {
+  const w = await esperando({ servidor: { verificar: NO_INSTALADA } })
+  await consultarA(w, 0)
+  await consultarA(w, 9)
+  w.servidor.verificar = ok(cobro())
+  await consultarA(w, 0)
+  w.servidor.verificar = NO_INSTALADA
+  await consultarA(w, 2)
+  assert.equal(w.f.puedeQuitar(), false)
+  await consultarA(w, 10)
+  assert.equal(w.f.puedeQuitar(), true)
+  w.servidor.verificar = { status: 409, cuerpo: { cobro: cobro(), error: 'Mercado Pago no permitió cancelar el cobro.' } }
+  await consultarA(w, 0)
+  assert.equal(w.f.puedeQuitar(), false, 'el servidor volvió a contestar')
+})
+
+test('quitar la espera: el comienzo de la falla sobrevive a recargar', async () => {
+  const w = await esperando({ servidor: { verificar: NO_INSTALADA } })
+  w.servidor.listar = NO_INSTALADA
+  await consultarA(w, 0)
+  const f2 = Flujo.crearFlujo(w.deps())
+  await consultarA(w, 10, f2)
+  assert.equal(f2.puedeQuitar(), true)
+})
+
+test('quitar la espera: también sin id, cuando la lista falla en el servidor', async () => {
+  const w = mundo({ servidor: { crear: { red: true }, listar: [lista(), NO_INSTALADA] } })
+  await w.cobrar()
+  await consultarA(w, 0)
+  await consultarA(w, 10)
+  assert.equal(w.f.puedeQuitar(), true)
+  assert.equal(w.f.quitarEspera(), true)
+  w.servidor.listar = lista(pagado())
+  await sinSolos(w)
+})
+
+test('quitar la espera: en creando, que la lista ande no tapa un verificar que falla siempre', async () => {
+  const c = cobro({ estado: 'creando' })
+  const w = mundo({ servidor: { crear: creado(c), verificar: { status: 500, cuerpo: null } } })
+  await w.cobrar()
+  await consultarA(w, 0)
+  await consultarA(w, 5)
+  await consultarA(w, 5)
+  assert.equal(w.f.puedeQuitar(), true)
+})
+
+// ---------------------------------------------------------------------------
 // Cierre de caja
 // ---------------------------------------------------------------------------
 async function paraCerrar(servidor = {}) {
