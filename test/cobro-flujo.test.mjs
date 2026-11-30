@@ -29,6 +29,11 @@ const cobro = (resto = {}) => ({
 const pagado = (resto = {}) => cobro({ estado: 'acreditado', acreditado_en: '2026-11-28T12:05:00.000Z', ...resto })
 const ok = (c, extra = {}) => ({ status: 200, cuerpo: { cobro: c, ...extra } })
 const lista = (...cobros) => ({ status: 200, cuerpo: { cobros } })
+// La hora del servidor, a propósito lejísimos de la del dispositivo de los tests.
+const SERVIDOR_AHORA = '2031-03-10T12:00:00.000Z'
+const SERVIDOR_DESDE = '2031-03-03T12:00:00.000Z'
+const propiosDelServidor = (propios, desde = SERVIDOR_DESDE) => ({ propios, propios_desde: desde, ahora: SERVIDOR_AHORA })
+const listaCon = (propios, cobros = [], desde) => ({ status: 200, cuerpo: { cobros, ...propiosDelServidor(propios, desde) } })
 const creado = (c, extra = {}) => ({ status: 201, cuerpo: { cobro: c, ...extra } })
 const TICKET = () => ({ cart: [{ productId: 'uni', name: 'Pipeta', price: 1000, qty: 2 }], pay: [{ method: 'qr', amount: 0, account: 'b' }], adj: 0, who: 'Luna' })
 const CUENTAS = {
@@ -45,7 +50,7 @@ function mundo({ servidor = {}, registrar, almacen, sesiones, movimientos = [] }
     online: true, sesion: true, ahora: 1_000_000, movimientos,
     sesiones: sesiones || [{ id: 's1', openedAt: 'x' }],
     carrito: null, config: { status: 200, cuerpo: { cuentas: CUENTAS } },
-    sincroniza: true, sincronizaciones: 0, alSincronizar: null,
+    servidorViejo: false,
     almacen: almacen || { m, getItem: (k) => (m.has(k) ? m.get(k) : null), setItem: (k, v) => m.set(k, String(v)), removeItem: (k) => m.delete(k) },
     resultado: registrar || (() => ({ resultado: 'registrado', avisado: true, guardado: true })),
   }
@@ -56,7 +61,13 @@ function mundo({ servidor = {}, registrar, almacen, sesiones, movimientos = [] }
       let r = w.servidor[accion]
       if (typeof r === 'function') r = await r(d)
       else if (Array.isArray(r)) r = r.length > 1 ? r.shift() : r[0]
-      return structuredClone(r || { red: true })
+      const salida = structuredClone(r || { red: true })
+      // Como el servidor: con `dispositivo`, listar trae además los cobros propios.
+      // Si el test no dice cuáles, son los suyos de `cobros`.
+      if (accion === 'listar' && !w.servidorViejo && d.dispositivo && salida.status === 200 && Array.isArray(salida.cuerpo?.cobros) && !salida.cuerpo.propios) {
+        Object.assign(salida.cuerpo, propiosDelServidor(salida.cuerpo.cobros.filter((c) => c.dispositivo === d.dispositivo)))
+      }
+      return salida
     },
     config: async () => structuredClone(w.config),
     async registrar(c, op) {
@@ -66,7 +77,6 @@ function mundo({ servidor = {}, registrar, almacen, sesiones, movimientos = [] }
       return r
     },
     movimientos: () => w.movimientos,
-    async sincronizar() { w.sincronizaciones++; if (w.alSincronizar) await w.alSincronizar(); return w.sincroniza },
     sesiones: () => w.sesiones,
     dispositivo: () => DISP,
     almacen: w.almacen,
@@ -1407,94 +1417,320 @@ test('sin id y apartado: al adoptarlo se respeta la marca y no se registra solo'
   instrucciones(w.f.explicacion(w.f.porRegistrar()[0]))
 })
 
-test('sin id: si el cobro ya está registrado acá y el servidor lo lista, la espera termina sin devolver la venta', async () => {
+// ---------------------------------------------------------------------------
+// El servidor dice cuál es el cobro de una espera sin id (`propios`), no el parecido
+// ---------------------------------------------------------------------------
+const registradoPorOtro = (extra = {}) => pagado({ registra: 'otro', registrado_en: '2031-03-10T12:01:00.000Z', ...extra })
+const noVuelve = (w, mensaje) => {
+  assert.equal(w.pend(), null)
+  assert.equal(w.carrito, null, 'la venta no vuelve a Vender')
+  assert.deepEqual(w.f.guardadas(), [])
+  assert.match(w.f.mensajes()[0].texto, mensaje)
+}
+
+test('listar manda el dispositivo', async () => {
+  const w = mundo()
+  await w.f.refrescar()
+  assert.deepEqual(w.llamadas, [{ accion: 'listar', dispositivo: DISP }])
+})
+
+test('sin id: otro dispositivo lo registró (solo figura en propios): la espera termina sin devolver la venta', async () => {
+  const w = await sinId()
+  w.servidor.listar = listaCon([registradoPorOtro()])
+  await w.f.tick()
+  noVuelve(w, /ya está registrada|registrado desde otro dispositivo/i)
+  assert.equal(w.registros.length, 0)
+})
+
+test('sin id: registrado en este dispositivo pero sin avisar al servidor: termina sin devolver la venta', async () => {
   const w = await sinId({ registrar: () => ({ resultado: 'ya_registrado', avisado: true }) })
   cargarVenta(w)
-  aparecePagado(w, pagado({ dispositivo: DISP }))
+  w.servidor.listar = listaCon([pagado()], [pagado()])
   await w.f.refrescar()
   await w.f.tick()
   assert.equal(w.pend(), null)
   assert.equal(w.carrito, null)
-  assert.ok(w.registros.length <= 1)
   assert.equal(w.movimientos.length, 1)
 })
 
-test('sin id: la venta ya está cargada (la registró otro dispositivo): termina sola, sin devolverla', async () => {
+test('sin id: descartado en otro lado: lo dice y no vuelve a Vender sola', async () => {
   const w = await sinId()
-  cargarVenta(w)
+  const d = cobro({ estado: 'descartado' })
+  w.servidor.listar = listaCon([d])
+  w.servidor.verificar = ok(d)
+  await w.f.tick()
   await w.f.tick()
   assert.equal(w.pend(), null)
   assert.equal(w.carrito, null)
-  assert.match(w.f.mensajes()[0].texto, /ya está registrada/i)
+  assert.equal(w.f.guardadas().length, 1, 'queda guardada aparte, a la vista')
+  assert.match(w.f.mensajes()[0].texto, /se descartó/)
 })
 
-test('"Volver a la venta" pide lista y ventas al día: lo que registró otro dispositivo no vuelve a Vender', async () => {
+test('sin id: propios lo trae fallido: se verifica y recién ahí vuelve la venta', async () => {
   const w = await sinId()
-  w.alSincronizar = () => cargarVenta(w)
-  assert.equal(await w.f.abandonar(), false)
-  assert.equal(w.sincronizaciones, 1)
+  const c = cobro({ estado: 'fallido' })
+  w.servidor.listar = listaCon([c])
+  w.servidor.verificar = ok(c)
+  await w.f.tick()
   assert.equal(w.pend(), null)
-  assert.equal(w.carrito, null)
-  assert.match(w.f.mensajes()[0].texto, /ya está registrada/i)
+  assert.deepEqual(w.carrito, TICKET())
 })
 
-test('"Volver a la venta": si la lista trae el cobro en ese momento, no vuelve la venta', async () => {
+test('una venta igual sincronizada de otro cobro no termina la espera: ni con la lista bien ni caída', async () => {
+  for (const listar of [lista(), { red: true }, { status: 500, cuerpo: null }]) {
+    const w = await sinId()
+    w.servidor.listar = listar
+    w.ahora += 3 * 60 * MIN
+    cargarVenta(w, pagado({ id: UUID(8), dispositivo: 'otro' }))
+    await w.f.tick()
+    await w.f.tick()
+    assert.ok(w.pend(), JSON.stringify(listar))
+    assert.deepEqual(w.f.mensajes().filter((m) => /ya está registrada/i.test(m.texto)), [])
+  }
+  const w = await sinId()
+  cargarVenta(w, pagado({ id: UUID(8), dispositivo: 'otro' }))
+  assert.equal(await w.f.abandonar(), true, 'el cobro nunca llegó al servidor: la venta vuelve')
+  assert.deepEqual(w.carrito, TICKET())
+})
+
+test('un cobro propio igual de antes (ya registrado) queda excluido por la lista previa a crear', async () => {
+  const anterior = registradoPorOtro({ id: UUID(6), registra: DISP })
+  const w = mundo({ servidor: { crear: { red: true }, listar: listaCon([anterior]) } })
+  await w.cobrar()
+  w.ahora += 61_000
+  await w.f.tick()
+  assert.equal(w.pend().id, null)
+  assert.equal(w.pend().sinRastro, true)
+  assert.equal(await w.f.abandonar(), true)
+  assert.deepEqual(w.carrito, TICKET())
+})
+
+test('un servidor que no manda propios es "no se puede comprobar": no se adopta, no se registra, no se vuelve', async () => {
+  const w = mundo({ servidor: { crear: { red: true } } })
+  w.servidorViejo = true
+  await w.f.cargarEstado()
+  await w.cobrar()
+  w.ahora += 61_000
+  await w.f.tick()
+  assert.notEqual(w.pend().sinRastro, true)
+  assert.equal(w.pend().sinComprobar, true)
+  w.servidor.listar = lista(pagado())
+  w.ahora += 61_000
+  await w.f.refrescar()
+  await w.f.tick()
+  assert.equal(w.pend().id, null, 'sin propios no se adopta')
+  assert.equal(w.registros.length, 0, 'ni se registra por fuera de la espera')
+  assert.deepEqual(w.f.porRegistrar(), [])
+  assert.equal(await w.f.abandonar(), false)
+  assert.equal(w.carrito, null)
+  assert.equal(w.f.puedeQuitarSinVenta(), true)
+
+  // el servidor se actualiza: sin la marca de antes de crear, sigue sin poder comprobarse
+  w.servidorViejo = false
+  w.servidor.listar = lista()
+  await w.f.tick()
+  assert.equal(await w.f.abandonar(), false)
+  assert.ok(w.pend())
+})
+
+test('propios que no alcanza (cortado o espera vieja) es "no se puede comprobar"; lo que sí aparece vale', async () => {
+  for (const desde of [SERVIDOR_AHORA, '2031-03-10T12:30:00.000Z', '2031-03-10T11:59:30.000Z', 'no es una fecha']) {
+    const w = await sinId()
+    w.servidor.listar = listaCon([], [], desde)
+    await w.f.tick()
+    assert.equal(w.pend().sinComprobar, true, desde)
+    assert.notEqual(w.pend().sinRastro, true, desde)
+    assert.equal(await w.f.abandonar(), false, desde)
+    assert.equal(w.carrito, null)
+  }
+  const w = await sinId()
+  w.servidor.listar = listaCon([registradoPorOtro()], [], '2031-03-10T12:30:00.000Z')
+  await w.f.tick()
+  noVuelve(w, /registrad/i)
+})
+
+test('una espera más vieja que la ventana: su cobro en `cobros` no se registra por fuera', async () => {
+  const w = await sinId()
+  w.servidor.listar = listaCon([], [pagado()], '2031-03-12T12:00:00.000Z')
+  await w.f.refrescar()
+  await w.f.tick()
+  await w.f.tick()
+  assert.equal(w.registros.length, 0)
+  assert.deepEqual(w.f.porRegistrar(), [])
+  assert.ok(w.pend())
+})
+
+test('"Volver a la venta" pide una respuesta nueva: lo que otro registró recién no vuelve a Vender', async () => {
+  const w = await sinId()
+  w.servidor.listar = listaCon([registradoPorOtro()])
+  const antes = w.cuantas('listar')
+  assert.equal(await w.f.abandonar(), false)
+  assert.ok(w.cuantas('listar') > antes)
+  noVuelve(w, /registrad/i)
+})
+
+test('"Volver a la venta": si propios trae el cobro sin registrar, la espera lo toma', async () => {
   const w = await sinId()
   aparecePagado(w)
   assert.equal(await w.f.abandonar(), false)
   resuelta(w)
 })
 
-test('"Volver a la venta": sin lista o sin sincronizar no se puede comprobar y la espera sigue', async () => {
-  for (const romper of [(w) => { w.servidor.listar = { red: true } }, (w) => { w.sincroniza = false }, (w) => { w.online = false }]) {
+test('"Volver a la venta": sin internet o con errores no vuelve, y se ofrece quitar sin devolver la venta', async () => {
+  for (const romper of [(w) => { w.servidor.listar = { red: true } }, (w) => { w.servidor.listar = { status: 500, cuerpo: null } }, (w) => { w.online = false }]) {
     const w = await sinId()
     romper(w)
     assert.equal(await w.f.abandonar(), false)
     assert.ok(w.pend())
     assert.equal(w.carrito, null)
+    assert.equal(w.f.puedeQuitarSinVenta(), true)
   }
 })
 
-test('una venta igual cargada antes de crear no se confunde con la de la espera', async () => {
-  for (const [antes, registradaPor] of [[10 * MIN, 'hace rato'], [30_000, 'recién']]) {
-    const w = mundo({ servidor: { crear: { red: true } } })
-    cargarVenta(w, pagado({ id: UUID(8) }), w.ahora - antes)
-    await w.cobrar()
-    w.ahora += 61_000
-    await w.f.tick()
-    assert.ok(w.pend(), registradaPor)
-    assert.equal(await w.f.abandonar(), true, registradaPor)
-    assert.deepEqual(w.carrito, TICKET())
-  }
-})
-
-test('una venta distinta registrada después no impide volver a la venta', async () => {
+test('quitar sin devolver la venta: no la devuelve, deja la marca y permite cerrar', async () => {
   const w = await sinId()
-  cargarVenta(w, pagado({ id: UUID(8), venta: { ...venta(), cliente: 'Otra' } }))
+  w.online = false
+  assert.equal(w.f.puedeQuitarSinVenta(), true)
+  assert.equal(w.f.quitarSinVenta(), true)
+  noVuelve(w, /Ventas.*Mercado Pago/s)
+  assert.equal((await w.f.revisarCierre('s1')).bloqueo, null)
+  w.online = true
+  w.servidor.listar = lista(pagado())
+  await sinSolos(w)
+  instrucciones(w.f.explicacion(w.f.porRegistrar()[0]))
+})
+
+test('quitar sin devolver la venta: solo cuando no se puede comprobar', async () => {
+  const bien = await sinId()
+  assert.equal(bien.f.puedeQuitarSinVenta(), false, 'la comprobación anda')
+  assert.equal(bien.f.quitarSinVenta(), false)
+  const conId = await esperando({ servidor: { verificar: { red: true } } })
+  await conId.f.tick()
+  assert.equal(conId.f.puedeQuitarSinVenta(), false)
+  conId.online = false
+  assert.equal(conId.f.puedeQuitarSinVenta(), false, 'una espera con id no se tira así')
+
+  const w = await sinId()
+  w.servidor.listar = { red: true }
+  await w.f.tick()
+  assert.equal(w.f.puedeQuitarSinVenta(), true)
+  w.servidor.listar = lista()
+  await w.f.tick()
+  assert.equal(w.f.puedeQuitarSinVenta(), false, 'volvió a poder comprobarse')
+
+  const sinGuardar = await sinId()
+  sinGuardar.online = false
+  const guardar = sinGuardar.almacen.setItem
+  sinGuardar.almacen.setItem = (k, v) => { if (k === 'caja_mp_soltados') throw new Error('lleno'); guardar(k, v) }
+  assert.equal(sinGuardar.f.quitarSinVenta(), false)
+  assert.ok(sinGuardar.pend())
+})
+
+test('"no se encontró ese cobro" sin internet: se puede quitar sin devolver la venta', async () => {
+  const w = await esperando({ servidor: { verificar: { status: 404, cuerpo: { cobro: null, error: 'No se encontró ese cobro.' } } } })
+  await w.f.tick()
+  w.online = false
+  assert.equal(await w.f.abandonar(), false)
+  assert.equal(w.f.puedeQuitarSinVenta(), true)
+  assert.equal(w.f.quitarSinVenta(), true)
+  assert.equal(w.carrito, null)
+})
+
+test('"no se encontró ese cobro" pero propios sí lo tiene: no se vuelve a la venta', async () => {
+  const w = await esperando({ servidor: { verificar: { status: 404, cuerpo: { cobro: null, error: 'No se encontró ese cobro.' } } } })
+  await w.f.tick()
+  w.servidor.listar = listaCon([cobro()], [cobro()])
+  assert.equal(await w.f.abandonar(), false)
+  assert.equal(w.carrito, null)
+  assert.ok(w.pend())
+})
+
+// ---------------------------------------------------------------------------
+// Con la venta ya cargada, igual quedan el aviso de plata y la verificación
+// ---------------------------------------------------------------------------
+test('venta ya cargada y sin verificar: el aviso "todavía podría pagar" queda fijo', async () => {
+  const w = await esperando()
+  const sv = cobro({ estado: 'cancelado', sin_verificar: true })
+  cargarVenta(w, sv)
+  w.servidor.verificar = ok(sv, { aviso: VIVA })
+  await w.f.tick()
+  assert.equal(w.pend(), null)
+  assert.equal(w.carrito, null)
+  assert.equal(w.f.avisos()[0].texto, VIVA)
+})
+
+test('venta ya cargada y sin verificar que resultó pagada: queda verificada', async () => {
+  const w = await esperando()
+  cargarVenta(w, cobro({ sin_verificar: true }))
+  w.servidor.verificar = ok(pagado({ sin_verificar: true }))
+  await w.f.tick()
+  assert.equal(w.verificadas.length, 1)
+  assert.equal(w.pend(), null)
+})
+
+test('una espera con id y la venta cargada no termina sin haberla verificado', async () => {
+  const w = await esperando({ servidor: { verificar: { red: true } } })
+  cargarVenta(w)
   await w.f.tick()
   assert.ok(w.pend())
-  assert.equal(await w.f.abandonar(), true)
-  assert.deepEqual(w.carrito, TICKET())
-})
-
-test('quitar la espera: si esa venta ya está registrada no se devuelve a Vender', async () => {
-  const w = await esperando({ servidor: { verificar: NO_INSTALADA } })
-  w.servidor.listar = NO_INSTALADA
-  await consultarA(w, 0)
-  await consultarA(w, 10)
-  cargarVenta(w)
-  w.f.quitarEspera()
+  w.servidor.verificar = ok(pagado())
+  await w.f.tick()
   assert.equal(w.pend(), null)
   assert.equal(w.carrito, null)
 })
 
-test('quitar la espera: también sin id, cuando la lista falla en el servidor', async () => {
+test('registrado sin verificar según la lista: la espera termina y el cobro igual se vuelve a verificar', async () => {
+  const sv = registradoPorOtro({ estado: 'cancelado', sin_verificar: true, acreditado_en: null })
+  const w = await sinId()
+  w.servidor.listar = listaCon([sv])
+  w.servidor.verificar = { red: true }
+  await w.f.tick()
+  assert.equal(w.pend(), null)
+  assert.equal(w.carrito, null)
+  assert.equal(w.f.avisos().length, 1)
+  w.servidor.verificar = ok(sv, { aviso: VIVA })
+  await w.f.verificarCobro(UUID(1))
+  assert.equal(w.f.avisos()[0].texto, VIVA)
+  w.servidor.verificar = ok(sv)
+  await w.f.verificarCobro(UUID(1))
+  assert.deepEqual(w.f.avisos(), [])
+})
+
+test('en creando, si la lista lo trae cerrado sin verificar se verifica antes: el aviso no se pierde', async () => {
+  const c = cobro({ estado: 'creando' })
+  const sv = cobro({ estado: 'cancelado', sin_verificar: true })
+  const w = mundo({ servidor: { crear: creado(c), verificar: ok(sv, { aviso: NO_ENCONTRADO }) } })
+  await w.cobrar()
+  w.servidor.listar = lista(sv)
+  await w.f.tick()
+  assert.equal(w.f.avisos()[0].texto, NO_ENCONTRADO)
+})
+
+test('quitar la espera: si esa venta ya está registrada no se devuelve a Vender y el cobro se sigue mirando', async () => {
+  const w = await esperando({ servidor: { verificar: NO_INSTALADA } })
+  w.servidor.listar = NO_INSTALADA
+  await consultarA(w, 0)
+  await consultarA(w, 10)
+  cargarVenta(w, cobro({ sin_verificar: true }))
+  assert.equal(w.f.quitarEspera(), false)
+  assert.equal(w.pend(), null)
+  assert.equal(w.carrito, null)
+  assert.equal(w.f.avisos().length, 1)
+  w.servidor.verificar = ok(pagado({ sin_verificar: true, registrado_en: 'x' }))
+  await w.f.verificarCobro(UUID(1))
+  assert.equal(w.verificadas.length, 1)
+  assert.deepEqual(w.f.avisos(), [])
+})
+
+test('quitar la espera es solo para una con id: sin id se ofrece quitar sin devolver la venta', async () => {
   const w = mundo({ servidor: { crear: { red: true }, listar: [lista(), NO_INSTALADA] } })
   await w.cobrar()
   await consultarA(w, 0)
   await consultarA(w, 10)
-  assert.equal(w.f.puedeQuitar(), true)
-  assert.equal(w.f.quitarEspera(), true)
+  assert.equal(w.f.puedeQuitar(), false)
+  assert.equal(w.f.puedeQuitarSinVenta(), true)
+  assert.equal(w.f.quitarSinVenta(), true)
+  assert.equal(w.carrito, null)
   w.servidor.listar = lista(pagado())
   await sinSolos(w)
 })

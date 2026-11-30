@@ -36,6 +36,13 @@ const LIBERAR_SIN_BUSQUEDA_MS = 60 * MIN
 // La búsqueda de Mercado Pago admite como mucho 30 días entre las dos fechas.
 const VENTANA_BUSQUEDA_MS = 30 * 24 * 60 * MIN - MIN
 const REVISAR_EN_LISTA_MS = MIN
+// `propios` de listar: con qué la app sabe qué pasó con un cobro cuya respuesta
+// de crear perdió. 7 días cubre una caja que quedó cerrada un fin de semana
+// largo. Mientras un dispositivo tiene un cobro en espera no crea otro, así que
+// ese queda entre los más nuevos y 50 sobran. Si igual no alcanzaran (o la
+// espera es más vieja), `propios_desde` lo dice y la app no saca conclusiones.
+const VENTANA_PROPIOS_MS = 7 * 24 * 60 * MIN
+const LIMITE_PROPIOS = 50
 const INTENTOS_CAS = 5
 // Mercado Pago espera 22 s la respuesta del aviso.
 const LIMITE_AVISO_MS = 20 * 1000
@@ -563,6 +570,18 @@ export function crearResolver({
     return revisados.filter(visible)
   }
 
+  // Los cobros recientes de un dispositivo en cualquier estado (también
+  // registrados y descartados). -> { cobros, desde, ahora }: `desde` es hasta
+  // dónde llega la respuesta; de lo creado antes no dice nada.
+  async function propios(dispositivo) {
+    const ahoraIso = iso()
+    const ventana = new Date(ms() - VENTANA_PROPIOS_MS).toISOString()
+    const cobros = await repo.listarCobrosDeDispositivo(dispositivo, ventana, LIMITE_PROPIOS)
+    const cortada = cobros.length >= LIMITE_PROPIOS
+    const desde = cortada ? new Date(cobros[cobros.length - 1].created_at).toISOString() : ventana
+    return { cobros, desde, ahora: ahoraIso }
+  }
+
   async function crear(datos) {
     const v = normalizarVenta(datos)
     if (v.error) return resultado(400, null, { error: v.error })
@@ -591,6 +610,8 @@ export function crearResolver({
       sesion_id: v.sesionId,
       dispositivo: v.dispositivo,
       expira_en: new Date(ms() + VIDA_COBRO_MS).toISOString(),
+      // Del mismo reloj que `propios_desde` y `ahora` de listar.
+      created_at: iso(),
     }
     let c = await repo.crearCobro(fila)
     if (!c) {
@@ -620,7 +641,7 @@ export function crearResolver({
   }
 
   return {
-    crear, verificar, cancelar, sinVerificar, descartar, listar, tomar, registrado,
+    crear, verificar, cancelar, sinVerificar, descartar, listar, propios, tomar, registrado,
     // Para el aviso.
     verificarFila, vincular, aplicar,
   }
@@ -654,7 +675,16 @@ function salida(r) {
 export async function atenderCobros(cuerpo, deps) {
   const accion = cuerpo?.accion
   const r = resolverDe(deps)
-  if (accion === 'listar') return { status: 200, cuerpo: { cobros: (await r.listar()).map(formaCobro) } }
+  if (accion === 'listar') {
+    const de = cuerpo.dispositivo
+    const sin = de === undefined || de === null
+    if (!sin && !(typeof de === 'string' && ID_DISPOSITIVO.test(de))) return pedidoInvalido('No se reconoce el dispositivo.')
+    const cobros = (await r.listar()).map(formaCobro)
+    if (sin) return { status: 200, cuerpo: { cobros } }
+    // Después de revisar los vencidos, así los estados salen al día.
+    const p = await r.propios(de)
+    return { status: 200, cuerpo: { cobros, propios: p.cobros.map(formaCobro), propios_desde: p.desde, ahora: p.ahora } }
+  }
   if (accion === 'crear') return salida(await r.crear(cuerpo))
   if (typeof accion !== 'string' || !ACCIONES_CON_ID.includes(accion)) {
     return pedidoInvalido('No se reconoce lo que se pidió.')

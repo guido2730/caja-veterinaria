@@ -37,7 +37,10 @@ function servidorFalso({ estado = cuentas({ b: LISTA_B }), cobros = [] } = {}) {
     if (body.accion === 'listar') {
       if (s.listarFalla) return 'red'
       const abierto = (c) => ['creando', 'pendiente', 'cancelando'].includes(c.estado)
-      return { status: 200, cuerpo: { cobros: [...filas.values()].filter((c) => abierto(c) || (!c.registrado_en && c.estado !== 'descartado' && (c.estado === 'acreditado' || c.sin_verificar))) } }
+      const cobros = [...filas.values()].filter((c) => abierto(c) || (!c.registrado_en && c.estado !== 'descartado' && (c.estado === 'acreditado' || c.sin_verificar)))
+      if (!body.dispositivo) return { status: 200, cuerpo: { cobros } }
+      // La hora del servidor, a propósito lejos de la del dispositivo.
+      return { status: 200, cuerpo: { cobros, propios: [...filas.values()].filter((c) => c.dispositivo === body.dispositivo), propios_desde: '2031-03-03T12:00:00.000Z', ahora: '2031-03-10T12:00:00.000Z' } }
     }
     if (body.accion === 'crear') {
       const c = nuevo(body)
@@ -570,7 +573,8 @@ test('crear perdido con dos pestañas y el motor real: una venta, el stock una v
   b.cerrar()
 })
 
-test('"Volver a la venta" sincroniza antes: la venta que registró otro dispositivo no vuelve al ticket', async () => {
+// Un crear cuya respuesta se pierde; la espera queda sin id y sin rastro.
+async function perdidaSinRastro() {
   const servidor = servidorFalso()
   let pedido = null
   servidor.respuestas.crear = (d) => { pedido = d; return 'red' }
@@ -582,17 +586,62 @@ test('"Volver a la venta" sincroniza antes: la venta que registró otro disposit
   app.local.setItem('caja_mp_pendiente', JSON.stringify(rec))
   await app.run('mp.tick()')
   assert.match(app.html('#app'), />Volver a la venta</)
-  // otro dispositivo lo registró y lo subió: ya no está en la lista
-  const c = cobroAjeno(1, { sesion_id: pedido.sesion_id, venta: { items: pedido.items, ajuste: pedido.ajuste, cliente: pedido.cliente, pagos: pedido.pagos } })
-  app.ctx.__c = c
-  const movs = json(app, `CobroMP.movimientosDeCobro(__c, new Date().toISOString(), 's1')`)
-  app.nube.tablas.get('prueba_movements') || app.nube.tablas.set('prueba_movements', new Map())
-  for (const m of movs) app.nube.tablas.get('prueba_movements').set(m.id, { id: m.id, data: m, updated_at: new Date().toISOString() })
+  assert.doesNotMatch(app.html('#app'), /sin devolver la venta/)
+  const cobro = (resto) => cobroAjeno(1, { dispositivo: DISP, monto: 6000, sesion_id: pedido.sesion_id, venta: { items: pedido.items, ajuste: pedido.ajuste, cliente: pedido.cliente, pagos: pedido.pagos }, ...resto })
+  return { app, servidor, cobro }
+}
+
+test('"Volver a la venta": lo que registró otro dispositivo (lo dice el servidor) no vuelve al ticket', async () => {
+  const { app, servidor, cobro } = await perdidaSinRastro()
+  servidor.falso.filas.set(UUID(1), cobro({ registra: 'otro', registrado_en: '2031-03-10T12:01:00.000Z' }))
   await app.run('mpAbandonar()')
   assert.equal(pend(app), null)
   assert.equal(app.run('cart.length'), 0)
-  assert.equal(app.run('S.movements.length'), 1)
-  assert.match(barra(app), /ya está registrada/i)
+  assert.match(barra(app), /registrad/i)
+  app.cerrar()
+})
+
+test('"Volver a la venta" no depende de la sincronización', async () => {
+  const { app } = await perdidaSinRastro()
+  app.run('sync = async () => false')
+  await app.run('mpAbandonar()')
+  assert.equal(pend(app), null)
+  assert.equal(app.run('cart.length'), 1)
+  app.cerrar()
+})
+
+test('sin poder comprobar: se quita la espera sin devolver la venta, con confirmación, y se puede cerrar', async () => {
+  const { app, servidor } = await perdidaSinRastro()
+  let si = false
+  app.ctx.confirm = (t) => { app.confirms.push(t); return si }
+  app.navegador.onLine = false
+  app.run(`view = 'vender'; render()`)
+  assert.match(app.html('#app'), />Quitar la espera sin devolver la venta</)
+  manejadoresValidos(app, app.html('#app'))
+  app.run('mpQuitarSinVenta()')
+  assert.match(app.confirms.at(-1), /la venta NO vuelve/i)
+  assert.match(app.confirms.at(-1), /Ventas/)
+  assert.match(app.confirms.at(-1), /Mercado Pago/)
+  assert.match(app.confirms.at(-1), /antes de volver a cobrarle/i)
+  assert.ok(pend(app))
+  si = true
+  app.run('mpQuitarSinVenta()')
+  assert.equal(pend(app), null)
+  assert.equal(app.run('cart.length'), 0)
+  assert.doesNotMatch(barra(app), /Venta sin cobrar|Cobro en espera/)
+  await app.run('cerrarDlg()')
+  assert.ok(abrioCierre(app), 'se puede cerrar la caja')
+  servidor.listarFalla = false
+  app.cerrar()
+})
+
+test('"Volver a la venta" cuando no se puede comprobar: avisa y ofrece quitar sin devolver', async () => {
+  const { app, servidor } = await perdidaSinRastro()
+  servidor.listarFalla = true
+  await app.run('mpAbandonar()')
+  assert.ok(pend(app))
+  assert.match(app.avisos.at(-1), /No se pudo comprobar/)
+  assert.match(app.html('#app'), />Quitar la espera sin devolver la venta</)
   app.cerrar()
 })
 

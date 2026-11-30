@@ -59,7 +59,7 @@ function conexionDe(cuenta, resto = {}) {
 const COBRO_VACIO = Object.freeze({
   estado: 'creando', mp_user_id: null, order_id: null, qr_data: null, venta: null, sesion_id: null,
   dispositivo: null, registra: null, registrado_en: null, sin_verificar: false, tardio: false,
-  acreditado_en: null, expira_en: null,
+  acreditado_en: null, expira_en: null, created_at: null,
 })
 const ESTADOS = ['creando', 'pendiente', 'cancelando', 'acreditado', 'cancelado', 'vencido', 'fallido', 'descartado']
 const unico = () => Object.assign(new Error('duplicate key'), { code: '23505' })
@@ -144,6 +144,11 @@ function repoMemoria({ conexiones = [] } = {}) {
     async listarCobrosVisibles() {
       await turno()
       return [...tabla.values()].filter((c) => abierto(c) || registrable(c)).map(copia)
+    },
+    async listarCobrosDeDispositivo(dispositivo, desde, limite) {
+      await turno()
+      return [...tabla.values()].filter((c) => c.dispositivo === dispositivo && Date.parse(c.created_at) >= Date.parse(desde))
+        .sort((a, b) => Date.parse(b.created_at) - Date.parse(a.created_at)).slice(0, limite).map(copia)
     },
     // Lo mismo que mp_tomar_registro en cobro-mp.sql.
     async tomarRegistro(id, dispositivo, forzar) {
@@ -940,6 +945,101 @@ test('listar: abiertos y los acreditados o sin verificar sin registrar; consulta
   await ctx.cobros({ accion: 'registrado', id: b.id, dispositivo: 'disp-1' })
   r = await ctx.cobros({ accion: 'listar' })
   assert.deepEqual(r.cuerpo.cobros.map((x) => x.id), [qr.id])
+})
+
+test('listar con dispositivo: además trae los cobros propios recientes en cualquier estado, con la misma forma', async () => {
+  const ctx = escenario()
+  const registrado = await crearQr(ctx)
+  ctx.f.pagar(orderDe(ctx, registrado))
+  await accion(ctx, 'verificar', registrado)
+  await ctx.cobros({ accion: 'tomar', id: registrado.id, dispositivo: 'disp-1', forzar: false })
+  await ctx.cobros({ accion: 'registrado', id: registrado.id, dispositivo: 'disp-1' })
+  const cancelado = await crearQr(ctx)
+  await accion(ctx, 'cancelar', cancelado)
+  const descartado = await crearQr(ctx)
+  ctx.f.pagar(orderDe(ctx, descartado))
+  await accion(ctx, 'verificar', descartado)
+  await ctx.cobros({ accion: 'descartar', id: descartado.id, dispositivo: 'disp-1' })
+  const abierto = await crearQr(ctx)
+  const ajeno = (await ctx.cobros({ ...pedidoPoint(), dispositivo: 'disp-2' })).cuerpo.cobro
+
+  const r = await ctx.cobros({ accion: 'listar', dispositivo: 'disp-1' })
+  assert.equal(r.status, 200)
+  assert.deepEqual(r.cuerpo.cobros.map((x) => x.id).sort(), [abierto.id, ajeno.id].sort(), '`cobros` sigue igual')
+  assert.deepEqual(r.cuerpo.propios.map((x) => x.id).sort(), [registrado.id, cancelado.id, descartado.id, abierto.id].sort())
+  const por = Object.fromEntries(r.cuerpo.propios.map((x) => [x.id, x]))
+  assert.equal(por[descartado.id].estado, 'descartado')
+  assert.ok(por[registrado.id].registrado_en)
+  assert.deepEqual(Object.keys(por[abierto.id]).sort(), Object.keys(r.cuerpo.cobros[0]).sort())
+  sinSecretos(r.cuerpo)
+  assert.equal(Date.parse(r.cuerpo.ahora) - Date.parse(r.cuerpo.propios_desde), 7 * DIA)
+})
+
+test('listar sin dispositivo responde como antes; con uno inválido, 400', async () => {
+  const ctx = escenario()
+  await crearQr(ctx)
+  for (const pedido of [{ accion: 'listar' }, { accion: 'listar', dispositivo: null }]) {
+    const r = await ctx.cobros(pedido)
+    assert.deepEqual(Object.keys(r.cuerpo), ['cobros'])
+  }
+  for (const dispositivo of ['', 'a b', 'x,registra.neq.y', 'x'.repeat(65), 5, true, {}]) {
+    const r = await ctx.cobros({ accion: 'listar', dispositivo })
+    assert.equal(r.status, 400, JSON.stringify(dispositivo))
+    assert.equal(r.cuerpo.error, 'No se reconoce el dispositivo.')
+  }
+})
+
+test('listar: propios cubre 7 días desde su creación, con el reloj del servidor', async () => {
+  const ctx = escenario()
+  const viejo = await crearQr(ctx)
+  assert.equal(ctx.fila(viejo.id).created_at, new Date(ctx.ahora).toISOString())
+  await accion(ctx, 'cancelar', viejo)
+  ctx.pasar(7 * DIA - MIN)
+  let r = await ctx.cobros({ accion: 'listar', dispositivo: 'disp-1' })
+  assert.deepEqual(r.cuerpo.propios.map((x) => x.id), [viejo.id])
+  ctx.pasar(2 * MIN)
+  r = await ctx.cobros({ accion: 'listar', dispositivo: 'disp-1' })
+  assert.deepEqual(r.cuerpo.propios, [])
+})
+
+test('listar: propios trae como mucho los 50 más nuevos y dice hasta dónde llega', async () => {
+  const ctx = escenario()
+  const base = await crearQr(ctx)
+  await accion(ctx, 'cancelar', base)
+  const molde = ctx.fila(base.id)
+  const t0 = Date.parse(molde.created_at)
+  for (let i = 1; i <= 60; i++) {
+    const id = `22222222-2222-4222-8222-${String(i).padStart(12, '0')}`
+    ctx.repo.tabla.set(id, { ...molde, id, order_id: null, created_at: new Date(t0 + i * 1000).toISOString() })
+  }
+  ctx.pasar(MIN * 5)
+  const r = await ctx.cobros({ accion: 'listar', dispositivo: 'disp-1' })
+  assert.equal(r.cuerpo.propios.length, 50)
+  assert.equal(r.cuerpo.propios_desde, new Date(t0 + 11 * 1000).toISOString(), 'el más viejo de los devueltos')
+})
+
+test('listar: propios muestra el estado después de revisar los vencidos', async () => {
+  const ctx = escenario()
+  const cobro = await crearQr(ctx)
+  ctx.pasar(12 * MIN)
+  ctx.f.vencer(orderDe(ctx, cobro))
+  const r = await ctx.cobros({ accion: 'listar', dispositivo: 'disp-1' })
+  assert.deepEqual(r.cuerpo.cobros, [])
+  assert.deepEqual(r.cuerpo.propios.map((x) => [x.id, x.estado]), [[cobro.id, 'vencido']])
+})
+
+test('repo: los cobros de un dispositivo, desde una fecha, los más nuevos primero y con tope', async () => {
+  const db = clienteFalso({ data: [{ id: '1' }], error: null })
+  assert.deepEqual(await crearRepo(db).listarCobrosDeDispositivo('disp-1', '2026-11-21T00:00:00.000Z', 50), [{ id: '1' }])
+  assert.deepEqual(db.pasos, [
+    ['from', 'mp_cobros'], ['select', '*'], ['eq', 'dispositivo', 'disp-1'], ['gte', 'created_at', '2026-11-21T00:00:00.000Z'],
+    ['order', 'created_at', { ascending: false }], ['limit', 50],
+  ])
+  for (const malo of ['', null, undefined, 'a,b']) {
+    await assert.rejects(crearRepo(clienteFalso()).listarCobrosDeDispositivo(malo, 'x', 1))
+  }
+  const roto = crearRepo(clienteFalso({ data: null, error: { code: '42501', message: 'detalle secreto' } }))
+  await assert.rejects(roto.listarCobrosDeDispositivo('d', 'x', 1), (e) => e.message.includes('42501') && !e.message.includes('detalle secreto'))
 })
 
 test('tomar: el que lo creó sin forzar, otro solo forzando, y nunca dos', async () => {

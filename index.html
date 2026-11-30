@@ -2190,7 +2190,6 @@ try{
     registrar: registrarCobro,
     movimientos: () => S.movements,
     sesiones: () => S.sessions,
-    sincronizar: syncEspera,
     dispositivo: mpDispositivo,
     almacen: localStorage,
     online: () => navigator.onLine,
@@ -2337,6 +2336,7 @@ function mpEsperaBotones({r, estado}){
     + (r.id ? boton('Cancelar cobro', 'mp.cancelar()', estado==='cancelando') + boton('Registrar sin verificar', 'mpRegistrarSinVerificar()') : '')
     + (r.sinRastro || r.noEncontrado ? boton('Volver a la venta', 'mpAbandonar()') : '')
     + (mp.puedeQuitar() && !(r.sinRastro || r.noEncontrado) ? boton('Quitar la espera', 'mpQuitarEspera()') : '')
+    + (mp.puedeQuitarSinVenta() ? boton('Quitar la espera sin devolver la venta', 'mpQuitarSinVenta()') : '')
     + (mp.puedeApartar() ? boton('Atender otra venta (este cobro sigue en espera)', 'mpApartar()') : '');
 }
 function mpEsperaHtml(){
@@ -2375,8 +2375,12 @@ function mpAbandonar(){
   if(!confirm('Antes de cobrarla de otra forma, revisá en la actividad de Mercado Pago y en las ventas que no se haya pagado. ¿Volver a la venta?')) return;
   return mp.abandonar().then(volvio => {
     const r = mp.pendiente();
-    if(!volvio && r && (r.sinRastro || r.noEncontrado)) alert('No se pudo comprobar si esa venta ya se cobró (hace falta consultar los cobros y sincronizar). Revisá internet y probá de nuevo.');
+    if(!volvio && r && r.sinComprobar) alert('No se pudo comprobar si esa venta ya se cobró. Probá de nuevo; si no se puede, está "Quitar la espera sin devolver la venta".');
   });
+}
+function mpQuitarSinVenta(){
+  if(!confirm('⚠ Se quita la espera y la venta NO vuelve a Vender: este ticket no se recupera.\n\nNo se pudo comprobar qué pasó con el cobro. Antes de volver a cobrarle a ese cliente, revisá Ventas (Historial) y la actividad de Mercado Pago. Si ese cobro se paga después, no se registra solo.\n\n¿Quitar la espera?')) return;
+  mp.quitarSinVenta();
 }
 function mpVerEspera(){ mp.volver(); view = 'vender'; render(); }
 

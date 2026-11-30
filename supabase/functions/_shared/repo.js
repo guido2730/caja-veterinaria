@@ -116,6 +116,15 @@ export function crearRepo(db) {
       return [...porId.values()]
     },
 
+    // Los que creó un dispositivo desde `desdeIso`, en cualquier estado: los más
+    // nuevos primero y como mucho `limite`.
+    async listarCobrosDeDispositivo(dispositivo, desdeIso, limite) {
+      if (!ID_DISPOSITIVO.test(dispositivo ?? '')) throw new Error('Dispositivo inválido en listarCobrosDeDispositivo')
+      return ejecutar('listarCobrosDeDispositivo', cobros().select('*')
+        .eq('dispositivo', dispositivo).gte('created_at', desdeIso)
+        .order('created_at', { ascending: false }).limit(limite))
+    },
+
     // mp_tomar_registro (cobro-mp.sql) decide todo en un solo update.
     async tomarRegistro(id, dispositivo, forzar) {
       const ok = await ejecutar('tomarRegistro',
