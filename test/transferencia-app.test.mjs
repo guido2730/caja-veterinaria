@@ -57,6 +57,7 @@ async function abrir({ servidor = servidorFalso(), ...opciones } = {}) {
 }
 const carrito = (app) => app.html('#cartBox')
 const dialogo = (app) => app.el('#dlg').innerHTML
+const cartel = (app) => app.el('#okdlg').innerHTML   // el cartel verde de pago recibido
 const movimientos = (app) => JSON.parse(app.run('JSON.stringify(S.movements)'))
 const stock = (app, id) => app.run(`S.products.find(p => p.id === '${id}').stock`)
 
@@ -146,8 +147,8 @@ test('"Es esta" reserva el ingreso y registra la venta verificada, con el stock 
   assert.equal(app.run('cart.length'), 0)
   assert.equal(app.local.getItem('caja_mp_ingreso'), null, 'la reserva en curso se borra al guardar la venta')
   assert.equal(app.run('mpTransf'), null)
-  assert.match(dialogo(app), /Pago recibido/)
-  assert.match(dialogo(app), /CUIT terminado en 076/)
+  assert.match(cartel(app), /Pago recibido/)
+  assert.match(cartel(app), /CUIT terminado en 076/)
   app.cerrar()
 })
 
@@ -253,9 +254,16 @@ test('Cobrar busca desde 10 minutos antes y, con una sola transferencia, registr
   const ms = movimientos(app).filter((m) => !m.voided)
   assert.deepEqual([ms.length, ms[0].method, ms[0].amount, ms[0].verified, ms[0].mpIngreso], [1, 'transferencia', 6000, true, '123'])
   assert.equal(stock(app, 'uni'), 3)
-  assert.match(dialogo(app), /Pago recibido/)
-  assert.match(dialogo(app), /CUIT terminado en 076/)
-  assert.match(dialogo(app), /registrada y verificada/)
+  assert.match(cartel(app), /Pago recibido/)
+  assert.match(cartel(app), /6\.000/)
+  assert.match(cartel(app), /Transferencia ·/)
+  assert.match(cartel(app), /Desde un banco/)
+  assert.match(cartel(app), /CUIT terminado en 076/)
+  assert.equal(app.el('#okdlg').open, true, 'el cartel está abierto')
+  assert.equal(app.el('#dlg').open, false, 'la ventana de espera se cerró')
+  app.run('mpExitoCerrar()')
+  assert.equal(app.el('#okdlg').open, false)
+  assert.equal(cartel(app), '')
   assert.equal(app.run('mpTransf'), null)
   assert.equal(app.local.getItem('caja_mp_ingreso'), null)
   app.cerrar()
@@ -273,7 +281,7 @@ test('si todavía no llegó, queda esperando y la venta sigue cargada; cuando ll
   servidor.buscar = () => ({ status: 200, cuerpo: { ingresos: [INGRESO], otros: 0, incompleto: false } })
   await app.run('mpTransfConsultar(mpTransf.n)')
   assert.equal(movimientos(app).filter((m) => m.verified).length, 1)
-  assert.match(dialogo(app), /Pago recibido/)
+  assert.match(cartel(app), /Pago recibido/)
   assert.equal(stock(app, 'uni'), 3)
   app.cerrar()
 })

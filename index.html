@@ -159,6 +159,27 @@ td.r,th.r{text-align:right}
 /* diálogos y cámara */
 dialog{border:1px solid var(--bd);border-radius:18px;background:var(--card);color:var(--tx);padding:24px;width:min(460px,calc(100vw - 24px));max-height:92vh;overflow:auto}
 dialog::backdrop{background:rgba(13,17,32,.55)}
+/* Cartel de pago recibido (QR, posnet y transferencia): cuadrado, centrado y sobrio. Tarjeta del color de la app; el verde (--ok) es solo el detalle. */
+.okd{--okt:rgba(11,143,94,.12)}
+:root[data-theme=dark] .okd{--okt:rgba(61,214,140,.16)}
+@media (prefers-color-scheme:dark){:root:not([data-theme=light]) .okd{--okt:rgba(61,214,140,.16)}}
+dialog.okd{width:min(320px,84vw);aspect-ratio:1/1;max-height:none;padding:0;border:1px solid var(--bd);border-radius:22px;background:var(--card);color:var(--tx);overflow:hidden;box-shadow:0 18px 50px rgba(13,17,32,.3);animation:okin .22s ease-out}
+dialog.okd::backdrop{background:rgba(13,17,32,.5)}
+.okc{position:relative;height:100%;box-sizing:border-box;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:5px;padding:22px;text-align:center}
+.okb{width:64px;height:64px;border-radius:50%;background:var(--okt);color:var(--ok);display:grid;place-items:center;margin-bottom:6px}
+.okb svg{width:32px;height:32px}
+.okc .tick{fill:none;stroke:currentColor;stroke-width:2.6;stroke-linecap:round;stroke-linejoin:round;stroke-dasharray:24;stroke-dashoffset:24;animation:oktick .4s .12s ease-out forwards}
+.okc h2{margin:0;font:700 12px/1.2 var(--sans,inherit);letter-spacing:.12em;text-transform:uppercase;color:var(--ok)}
+.okc .okm{font:800 40px/1.05 var(--disp);letter-spacing:-.03em;color:var(--tx)}
+.okc .okl{font-size:13px;line-height:1.35;color:var(--mut);text-wrap:balance}
+.okc button{margin-top:12px;min-height:42px;padding:0 30px;background:transparent;color:var(--tx);border:1px solid var(--bd2);border-radius:12px;font-weight:650}
+.okc button:hover{background:var(--ac2)}
+.okc button:focus-visible{outline:3px solid var(--ac);outline-offset:2px}
+.okc::after{content:"";position:absolute;left:0;right:0;bottom:0;height:3px;background:var(--ok);opacity:.55;transform-origin:left;animation:okbar 10s linear forwards}
+@keyframes okin{from{opacity:0;transform:translateY(6px) scale(.97)}to{opacity:1;transform:none}}
+@keyframes oktick{to{stroke-dashoffset:0}}
+@keyframes okbar{to{transform:scaleX(0)}}
+@media (prefers-reduced-motion:reduce){dialog.okd{animation:none}.okc .tick{animation:none;stroke-dashoffset:0}.okc::after{animation:none;display:none}}
 .found{display:flex;justify-content:space-between;gap:12px;flex-wrap:wrap;align-items:center}
 video{width:100%;border-radius:12px;background:#000}
 details{margin-bottom:12px}summary{cursor:pointer;color:var(--ac);font-weight:650;margin-bottom:8px}
@@ -212,6 +233,7 @@ details{margin-bottom:12px}summary{cursor:pointer;color:var(--ac);font-weight:65
 <main id="app"></main>
 <dialog id="dlg"></dialog>
 <dialog id="camdlg"></dialog>
+<dialog id="okdlg" class="okd" aria-label="Pago recibido"></dialog>
 <!-- supabase-js 2.58.0, copia exacta del paquete de npm (dist/umd/supabase.js). Va en el repo para no depender de un CDN. -->
 <script src="vendor/supabase-js-2.58.0.js"></script>
 <!-- Reglas del cobro con Mercado Pago y nombre de las tablas (sin pantallas ni red propia). -->
@@ -2212,6 +2234,7 @@ try{
       igual: t => !editing && JSON.stringify(mpTicketActual()) === JSON.stringify(t),
     },
     marcarVerificada: mpMarcarVerificada,
+    exito: mpExitoCobro,
     cambio: mpCambio,
   });
 }catch(e){ console.error(e); }
@@ -2431,11 +2454,33 @@ async function mpTransfConsultar(n){
   mpTransfPintar();
   t.timer = setTimeout(() => { if(mpTransf===t && dlg.open && dlg.innerHTML.includes('data-mpt="' + t.n + '"')) mpTransfConsultar(t.n); }, t.auto ? MP_TRANSF_CADA : MP_TRANSF_CADA_MANUAL);
 }
-function mpTransfRecibido(i, monto){
-  modal(`<h2 role="status">✓ Pago recibido</h2><div class="total">${fmt(monto)}</div>
-    <p class="mut">${mpTransfOrigen(i)} · ${esc(mpTransfHora(i.fecha))} · ${mpTransfDoc(i)}</p>
-    <p>La venta quedó registrada y verificada.</p>
-    <div class="row"><div><button class="b" style="width:100%" onclick="closeModal()">Listo</button></div></div>`);
+function mpTransfRecibido(i, monto, cuenta){
+  mpExito({monto, via: 'Transferencia · ' + accLabel(cuenta), detalle: `${mpTransfOrigen(i)} · ${mpTransfHora(i.fecha)} · ${mpTransfDoc(i)}`});
+}
+
+/* --- cartel de pago recibido (QR, posnet y transferencia) --- */
+const okdlg = $('#okdlg');
+let mpExitoTimer = null;
+const MP_EXITO_MS = 10000;
+// monto: número; via y detalle: texto sin escapar (se escapa acá). Se cierra solo a los 10 segundos, con "Listo", tocando afuera o con Esc.
+function mpExito({monto, via, detalle}){
+  try{
+    clearTimeout(mpExitoTimer);
+    okdlg.innerHTML = `<div class="okc" role="status" aria-live="assertive">
+      <div class="okb"><svg viewBox="0 0 24 24" aria-hidden="true"><path class="tick" d="M5 12.5l4.5 4.5L19 7.5"/></svg></div>
+      <h2>Pago recibido</h2><div class="okm">${fmt(monto)}</div>
+      <div class="okl">${esc(via)}</div><div class="okl">${esc(detalle)}</div>
+      <button type="button" onclick="mpExitoCerrar()">Listo</button></div>`;
+    if(!okdlg.open) okdlg.showModal();
+    mpExitoTimer = setTimeout(mpExitoCerrar, MP_EXITO_MS);
+    if(navigator.vibrate) navigator.vibrate(120);
+  }catch(e){ console.error(e); }
+}
+function mpExitoCerrar(){ clearTimeout(mpExitoTimer); if(okdlg.open) okdlg.close(); okdlg.innerHTML = ''; }
+okdlg.addEventListener('click', e => { if(e.target === okdlg) mpExitoCerrar(); });
+// Un cobro con QR o posnet que se acreditó y quedó registrado (lo llama cobro-flujo.js).
+function mpExitoCobro(c){
+  mpExito({monto: Number(c.monto), via: mpViaTexto(c.via) + ' · ' + accLabel(c.cuenta), detalle: 'Venta registrada y verificada'});
 }
 async function mpTransfElegir(id){
   const t = mpTransf;
@@ -2460,7 +2505,7 @@ async function mpTransfElegir(id){
     if(!igual()){ t.error = 'La venta cambió mientras se confirmaba. La transferencia quedó reservada para esa venta: volvé a elegirla con la venta correcta.'; mpTransfPintar(); return; }
     mpTransfCerrar();
     cobrar({saleId, cuenta: t.cuenta, monto: t.monto, ingresoId: id});
-    if(S.movements.some(m => m.saleId===saleId && m.mpIngreso===id)) mpTransfRecibido(ing, t.monto);
+    if(S.movements.some(m => m.saleId===saleId && m.mpIngreso===id)) mpTransfRecibido(ing, t.monto, t.cuenta);
     return;
   }
   if(r.status===409 && r.cuerpo && ['usado', 'no_es', 'importe'].includes(r.cuerpo.codigo)) mpIngresoOlvidar();

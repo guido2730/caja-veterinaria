@@ -559,6 +559,10 @@
       else guardarSinRegistrar(cobro)
       if (silencioso && r.resultado === 'ya_registrado' && r.avisado !== false) mensajes.delete(id)
       else decir(id, mensajeRegistro(r, cobro).texto, mensajeRegistro(r, cobro).grave)
+      // Pago acreditado y venta registrada en este dispositivo: cartel de pago recibido.
+      if (r.resultado === 'registrado' && r.guardado !== false && cobro.estado === 'acreditado' && deps.exito) {
+        try { deps.exito(cobro, r) } catch (e) { /* el cartel no puede frenar el registro */ }
+      }
       ocupados.delete(id)
       cambio({ datos: true })
       return r
