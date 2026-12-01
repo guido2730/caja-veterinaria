@@ -60,23 +60,36 @@ const dialogo = (app) => app.el('#dlg').innerHTML
 const movimientos = (app) => JSON.parse(app.run('JSON.stringify(S.movements)'))
 const stock = (app, id) => app.run(`S.products.find(p => p.id === '${id}').stock`)
 
-test('el botón de buscar aparece solo con transferencia, cuenta conectada, internet y la venta sin editar', async () => {
+test('Cobrar espera la transferencia solo con transferencia, cuenta conectada, internet y la venta sin editar', async () => {
   const app = await abrir()
   app.run(CARRITO())
-  assert.match(carrito(app), /Buscar la transferencia de[^<]*6\.000/)
+  assert.match(carrito(app), /onclick="mpTransfCobrar\(\)"/)
+  assert.match(carrito(app), /Ya lo cobré/)
+  assert.match(carrito(app), /se espera hasta 5 minutos la transferencia de[^<]*6\.000/)
+  assert.doesNotMatch(carrito(app), /Buscar la transferencia/, 'sin un cobro QR en la venta no hay botón de buscar')
   for (const otro of ['efectivo', 'qr', 'tarjeta']) {
     app.run(CARRITO(otro))
-    assert.doesNotMatch(carrito(app), /Buscar la transferencia/, otro)
+    assert.doesNotMatch(carrito(app), /mpTransfCobrar/, otro)
   }
   app.run(CARRITO('transferencia', 'c'))   // cuenta sin conectar
-  assert.doesNotMatch(carrito(app), /Buscar la transferencia/)
+  assert.doesNotMatch(carrito(app), /mpTransfCobrar/)
+  assert.match(carrito(app), /onclick="cobrar\(\)"/)
   app.run(CARRITO())
   app.navegador.onLine = false
   app.run('drawCart()')
-  assert.doesNotMatch(carrito(app), /Buscar la transferencia/)
+  assert.doesNotMatch(carrito(app), /mpTransfCobrar/)
   app.navegador.onLine = true
   app.run(`editing = {saleId:'x', ts:new Date().toISOString()}; drawCart()`)
-  assert.doesNotMatch(carrito(app), /Buscar la transferencia/)
+  assert.doesNotMatch(carrito(app), /mpTransfCobrar/)
+  app.cerrar()
+})
+
+test('con un cobro QR en la misma venta, Cobrar es del QR y la transferencia se busca con un botón', async () => {
+  const app = await abrir()
+  app.run(`cart = [{productId:'uni', name:'Pipeta · Unidad', price:3000, qty:2}];
+    pay = [{method:'qr', amount:0, account:'b'}, {method:'transferencia', amount:2000, account:'b'}]; adj = 0; who = ''; view = 'vender'; render();`)
+  assert.match(carrito(app), /Buscar la transferencia de[^<]*2\.000/)
+  assert.doesNotMatch(carrito(app), /mpTransfCobrar/)
   app.cerrar()
 })
 
@@ -94,10 +107,12 @@ test('con un pago dividido se busca el importe de la parte por transferencia', a
   const app = await abrir()
   app.run(`cart = [{productId:'uni', name:'Pipeta · Unidad', price:3000, qty:2}];
     pay = [{method:'efectivo', amount:0}, {method:'transferencia', amount:2000, account:'b'}]; adj = 0; who = ''; view = 'vender'; render();`)
-  assert.match(carrito(app), /Buscar la transferencia de[^<]*2\.000/)
-  assert.doesNotMatch(carrito(app), /Buscar la transferencia de[^<]*4\.000/)
+  assert.match(carrito(app), /la transferencia de[^<]*2\.000/)
+  assert.doesNotMatch(carrito(app), /la transferencia de[^<]*4\.000/)
   app.run(`pay = [{method:'transferencia', amount:0, account:'b'}, {method:'efectivo', amount:2000}]; drawCart()`)
-  assert.match(carrito(app), /Buscar la transferencia de[^<]*4\.000/)
+  assert.match(carrito(app), /la transferencia de[^<]*4\.000/)
+  await app.run('mpTransfCobrar()')
+  assert.equal(app.servidor.llamadas[0].monto, 4000)
   app.cerrar()
 })
 
@@ -131,6 +146,8 @@ test('"Es esta" reserva el ingreso y registra la venta verificada, con el stock 
   assert.equal(app.run('cart.length'), 0)
   assert.equal(app.local.getItem('caja_mp_ingreso'), null, 'la reserva en curso se borra al guardar la venta')
   assert.equal(app.run('mpTransf'), null)
+  assert.match(dialogo(app), /Pago recibido/)
+  assert.match(dialogo(app), /CUIT terminado en 076/)
   app.cerrar()
 })
 
@@ -186,27 +203,187 @@ test('sin respuesta del servidor al reservar: no se registra y la venta sigue ca
   app.cerrar()
 })
 
-test('si la venta no se guarda (stock insuficiente rechazado), la reserva se retoma con la misma venta', async () => {
+test('a mano, el stock insuficiente se pregunta antes de reservar el ingreso: si se rechaza no se reserva nada', async () => {
   let aceptar = false
   const app = await abrir({ confirmar: (t) => (/Stock insuficiente/.test(t) ? aceptar : true) })
   app.run(`S.products.find(p => p.id === 'uni').stock = 1; ${CARRITO()}`)
   await app.run('mpTransfBuscar(0)')
   await app.run(`mpTransfElegir('123')`)
+  assert.equal(app.servidor.llamadas.filter((l) => l.accion === 'usar').length, 0)
   assert.equal(movimientos(app).length, 0)
-  const guardada = JSON.parse(app.local.getItem('caja_mp_ingreso'))
-  assert.deepEqual([guardada.ingresoId, guardada.cuenta], ['123', 'b'])
-  // la búsqueda siguiente lo muestra como usado por esta misma venta: se puede volver a elegir
-  app.servidor.buscar = () => ({ status: 200, cuerpo: { ingresos: [{ ...INGRESO, usado: { venta_id: guardada.saleId, dispositivo: DISP } }], otros: 0, incompleto: false } })
+  assert.equal(app.local.getItem('caja_mp_ingreso'), null)
   aceptar = true
+  await app.run(`mpTransfElegir('123')`)
+  assert.equal(movimientos(app).filter((m) => !m.voided).length, 1)
+  assert.equal(stock(app, 'uni'), 0)
+  assert.equal(app.confirms.filter((t) => /Stock insuficiente/.test(t)).length, 2, 'se pregunta una vez por intento, no dos')
+  app.cerrar()
+})
+
+test('una reserva anotada en este dispositivo se retoma con la misma venta', async () => {
+  const app = await abrir()
+  app.local.setItem('caja_mp_ingreso', JSON.stringify({ ingresoId: '123', cuenta: 'b', saleId: 'venta-previa' }))
+  app.servidor.buscar = () => ({ status: 200, cuerpo: { ingresos: [{ ...INGRESO, usado: { venta_id: 'venta-previa', dispositivo: DISP } }], otros: 0, incompleto: false } })
+  app.run(CARRITO())
   await app.run('mpTransfBuscar(0)')
   assert.match(dialogo(app), /Es esta: cobrar y verificar/)
   await app.run(`mpTransfElegir('123')`)
   const usar = app.servidor.llamadas.filter((l) => l.accion === 'usar')
-  assert.equal(usar.length, 2)
-  assert.equal(usar[1].venta_id, guardada.saleId, 'se repite con la misma venta')
+  assert.equal(usar[0].venta_id, 'venta-previa')
   const ms = movimientos(app).filter((m) => !m.voided)
-  assert.deepEqual([ms.length, ms[0].saleId, ms[0].mpIngreso, ms[0].verified], [1, guardada.saleId, '123', true])
+  assert.deepEqual([ms.length, ms[0].saleId, ms[0].mpIngreso, ms[0].verified], [1, 'venta-previa', '123', true])
   assert.equal(app.local.getItem('caja_mp_ingreso'), null)
+  app.cerrar()
+})
+
+// ---------------------------------------------------------------------------
+// Cobrar espera sola (hasta 5 minutos) y registra cuando aparece una sola transferencia
+// ---------------------------------------------------------------------------
+test('Cobrar busca desde 10 minutos antes y, con una sola transferencia, registra sola y confirma', async () => {
+  const app = await abrir()
+  app.run(CARRITO())
+  const antes = Date.now()
+  await app.run('mpTransfCobrar()')
+  const [busqueda, reserva] = app.servidor.llamadas
+  assert.equal(busqueda.accion, 'buscar')
+  assert.deepEqual([busqueda.cuenta, busqueda.monto, busqueda.dias], ['b', 6000, 1])
+  const desde = Date.parse(busqueda.desde)
+  assert.ok(Math.abs(desde - (antes - 10 * 60 * 1000)) < 5000, 'mira hasta 10 minutos antes de tocar Cobrar')
+  assert.equal(reserva.accion, 'usar')
+  const ms = movimientos(app).filter((m) => !m.voided)
+  assert.deepEqual([ms.length, ms[0].method, ms[0].amount, ms[0].verified, ms[0].mpIngreso], [1, 'transferencia', 6000, true, '123'])
+  assert.equal(stock(app, 'uni'), 3)
+  assert.match(dialogo(app), /Pago recibido/)
+  assert.match(dialogo(app), /CUIT terminado en 076/)
+  assert.match(dialogo(app), /registrada y verificada/)
+  assert.equal(app.run('mpTransf'), null)
+  assert.equal(app.local.getItem('caja_mp_ingreso'), null)
+  app.cerrar()
+})
+
+test('si todavía no llegó, queda esperando y la venta sigue cargada; cuando llega se registra sola', async () => {
+  const servidor = servidorFalso({ ingresos: [] })
+  const app = await abrir({ servidor })
+  app.run(CARRITO())
+  await app.run('mpTransfCobrar()')
+  assert.match(dialogo(app), /Esperando la transferencia de[^<]*6\.000/)
+  assert.match(dialogo(app), /Se busca sola cada 8 segundos/)
+  assert.equal(movimientos(app).length, 0)
+  assert.equal(app.run('cart.length'), 1)
+  servidor.buscar = () => ({ status: 200, cuerpo: { ingresos: [INGRESO], otros: 0, incompleto: false } })
+  await app.run('mpTransfConsultar(mpTransf.n)')
+  assert.equal(movimientos(app).filter((m) => m.verified).length, 1)
+  assert.match(dialogo(app), /Pago recibido/)
+  assert.equal(stock(app, 'uni'), 3)
+  app.cerrar()
+})
+
+test('con más de una transferencia posible no elige sola: muestra la lista', async () => {
+  const otra = { ...INGRESO, id: '456', documento: { tipo: 'DNI', fin: '999' } }
+  const app = await abrir({ servidor: servidorFalso({ ingresos: [INGRESO, otra] }) })
+  app.run(CARRITO())
+  await app.run('mpTransfCobrar()')
+  assert.equal(movimientos(app).length, 0)
+  assert.equal(app.servidor.llamadas.filter((l) => l.accion === 'usar').length, 0)
+  assert.match(dialogo(app), /más de una transferencia posible/)
+  assert.equal((dialogo(app).match(/Es esta: cobrar y verificar/g) || []).length, 2)
+  await app.run(`mpTransfElegir('456')`)
+  const [m] = movimientos(app).filter((x) => !x.voided)
+  assert.equal(m.mpIngreso, '456')
+  app.cerrar()
+})
+
+test('un ingreso ya usado no cuenta: si queda uno libre se registra solo con ese', async () => {
+  const usado = { ...INGRESO, id: '777', usado: { venta_id: 'otra', dispositivo: 'disp-otro' } }
+  const app = await abrir({ servidor: servidorFalso({ ingresos: [usado, INGRESO] }) })
+  app.run(CARRITO())
+  await app.run('mpTransfCobrar()')
+  assert.equal(movimientos(app).filter((m) => !m.voided)[0].mpIngreso, '123')
+  const soloUsado = await abrir({ servidor: servidorFalso({ ingresos: [usado] }) })
+  soloUsado.run(CARRITO())
+  await soloUsado.run('mpTransfCobrar()')
+  assert.equal(movimientos(soloUsado).length, 0)
+  assert.match(dialogo(soloUsado), /Esperando la transferencia/)
+  app.cerrar(); soloUsado.cerrar()
+})
+
+test('a los 5 minutos sin transferencia deja de buscar sola y ofrece seguir esperando o anotar sin verificar', async () => {
+  const servidor = servidorFalso({ ingresos: [] })
+  const app = await abrir({ servidor })
+  app.run(CARRITO())
+  await app.run('mpTransfCobrar()')
+  app.run('mpTransf.limite = Date.now() - 1')
+  await app.run('mpTransfConsultar(mpTransf.n)')
+  assert.match(dialogo(app), /No apareció la transferencia en 5 minutos/)
+  assert.match(dialogo(app), /Seguir esperando 5 min/)
+  assert.equal(app.run('mpTransf.vencida'), true)
+  // seguir esperando
+  await app.run('mpTransfSeguir()')
+  assert.equal(app.run('mpTransf.vencida'), false)
+  assert.ok(app.run('mpTransf.limite') > Date.now() + 4 * 60 * 1000)
+  // ya lo cobré: se anota sin verificar y se cierra la espera
+  app.run('mpTransfSinVerificar()')
+  const ms = movimientos(app).filter((m) => !m.voided)
+  assert.deepEqual([ms.length, !!ms[0].verified, ms[0].mpIngreso || null], [1, false, null])
+  assert.equal(app.run('mpTransf'), null)
+  app.cerrar()
+})
+
+test('cerrar la ventana corta la espera: no se vuelve a buscar ni a registrar', async () => {
+  const servidor = servidorFalso({ ingresos: [] })
+  const app = await abrir({ servidor })
+  app.run(CARRITO())
+  await app.run('mpTransfCobrar()')
+  const n = app.run('mpTransf.n')
+  const llamadas = servidor.llamadas.length
+  app.run('mpTransfCerrar()')
+  servidor.buscar = () => ({ status: 200, cuerpo: { ingresos: [INGRESO], otros: 0, incompleto: false } })
+  await app.run(`mpTransfConsultar(${n})`)
+  assert.equal(servidor.llamadas.length, llamadas)
+  assert.equal(movimientos(app).length, 0)
+  assert.equal(app.run('cart.length'), 1)
+  app.cerrar()
+})
+
+test('el stock insuficiente se pregunta antes de esperar: si se rechaza no se busca nada; si se acepta no se vuelve a preguntar', async () => {
+  let aceptar = false
+  const app = await abrir({ confirmar: (t) => (/Stock insuficiente/.test(t) ? aceptar : true) })
+  app.run(`S.products.find(p => p.id === 'uni').stock = 1; ${CARRITO()}`)
+  await app.run('mpTransfCobrar()')
+  assert.equal(app.servidor.llamadas.length, 0)
+  assert.equal(app.run('mpTransf'), null)
+  aceptar = true
+  await app.run('mpTransfCobrar()')
+  assert.equal(movimientos(app).filter((m) => !m.voided).length, 1)
+  assert.equal(stock(app, 'uni'), 0)
+  assert.equal(app.confirms.filter((t) => /Stock insuficiente/.test(t)).length, 2)
+  app.cerrar()
+})
+
+test('si no se puede reservar, no se registra y sigue esperando', async () => {
+  const servidor = servidorFalso()
+  servidor.usar = () => ({ status: 503, cuerpo: { error: 'No se pudo reservar el ingreso. Probá de nuevo.' } })
+  const app = await abrir({ servidor })
+  app.run(CARRITO())
+  await app.run('mpTransfCobrar()')
+  assert.equal(movimientos(app).length, 0)
+  assert.equal(app.run('cart.length'), 1)
+  assert.match(dialogo(app), /No se pudo reservar el ingreso/)
+  assert.notEqual(app.run('mpTransf'), null, 'la espera sigue')
+  app.cerrar()
+})
+
+test('si otro dispositivo se queda con el ingreso justo antes (409), no se registra y la próxima búsqueda ya no lo cuenta', async () => {
+  const servidor = servidorFalso()
+  servidor.usar = () => ({ status: 409, cuerpo: { error: 'Ese ingreso ya se usó en otra venta.', codigo: 'usado' } })
+  const app = await abrir({ servidor })
+  app.run(CARRITO())
+  await app.run('mpTransfCobrar()')
+  assert.equal(movimientos(app).length, 0)
+  servidor.buscar = () => ({ status: 200, cuerpo: { ingresos: [{ ...INGRESO, usado: { venta_id: 'otra', dispositivo: 'disp-otro' } }], otros: 0, incompleto: false } })
+  await app.run('mpTransfConsultar(mpTransf.n)')
+  assert.equal(movimientos(app).length, 0)
+  assert.match(dialogo(app), /Esperando la transferencia/)
   app.cerrar()
 })
 

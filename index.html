@@ -1184,6 +1184,7 @@ function drawCart(){
   const rest = pay.slice(1).reduce((a,p)=>a+p.amount,0);
   // Cobro con Mercado Pago: si se puede, el importe es el del cobro (en centavos). null = el ticket de siempre.
   const auto = mpOfrece();
+  const transf = auto ? [] : mpTransfPartes();   // sin cobro QR o posnet: Cobrar espera la transferencia
   mpFirma = mpFirmaDe(auto);
   if(auto && !auto.venta.error) total = auto.venta.total;
   $('#cartBox').innerHTML = `<h2>${editing ? 'Editando venta' : 'Venta actual'}</h2>` + (editing ? `<div class="row" style="align-items:center;margin-bottom:10px"><div class="mut" style="font-size:13px">Hecha a las ${new Date(editing.ts).toLocaleTimeString('es-AR',{hour:'2-digit',minute:'2-digit'})}. Al guardar reemplaza a la original.</div><div class="fit"><button class="s" onclick="cancelEdit()">Cancelar edición</button></div></div>` : '') + (cart.length ? `<div class="lines">${cart.map((l,i)=>`<div class="line"><div class="ln"><span>${esc(l.name)} ${l.productId?'':'<span class="tag">servicio</span>'}</span><span class="sub">${fmt(l.price*l.qty)}</span></div>
@@ -1199,9 +1200,9 @@ function drawCart(){
       ${p.method!=='efectivo' ? `<div><select aria-label="Cuenta de cobro" onchange="pay[${i}].account=this.value">${aopts(p.account||defAcc())}</select></div>` : ''}
       <div>${i===0?`<input disabled value="${fmt(total-rest)}">`:`<input inputmode="decimal" value="${p.amount||''}" placeholder="Monto" onchange="pay[${i}].amount=num(this.value);drawCart()">`}</div>
       ${i?`<div class="fit"><button class="d" onclick="pay.splice(${i},1);drawCart()">✕</button></div>`:''}</div>`).join('')}
-    <button class="s" onclick="pay.push({method:'tarjeta',amount:0});drawCart()">+ Dividir pago</button></div>${auto ? mpAutoHtml(auto) : ''}${mpTransfHtml()}
+    <button class="s" onclick="pay.push({method:'tarjeta',amount:0});drawCart()">+ Dividir pago</button></div>${auto ? mpAutoHtml(auto) : ''}${mpTransfHtml(auto, transf)}
     <div class="pay"><div><div class="total">${fmt(total)}</div>${adj?`<div class="mut">Subtotal ${fmt(sub)} · ajuste ${adj>0?'+':''}${adj}%</div>`:''}</div>
-    <div class="fit acts${auto ? ' mpacts' : ''}"><button class="s cancel" onclick="cancelSale()">Cancelar</button>${auto ? mpBotonesHtml(auto) : `<button class="b" onclick="cobrar()">${editing ? 'Guardar cambios' : 'Cobrar'}</button>`}</div></div>` : '<div class="empty">Escaneá un producto o agregá un servicio</div>');
+    <div class="fit acts${auto || transf.length ? ' mpacts' : ''}"><button class="s cancel" onclick="cancelSale()">Cancelar</button>${auto ? mpBotonesHtml(auto) : transf.length ? mpTransfBotonesHtml() : `<button class="b" onclick="cobrar()">${editing ? 'Guardar cambios' : 'Cobrar'}</button>`}</div></div>` : '<div class="empty">Escaneá un producto o agregá un servicio</div>');
   if(first){ box.classList.remove('print'); void box.offsetWidth; box.classList.add('print'); }
 }
 function autoOpen(p, need, opened){
@@ -1256,7 +1257,8 @@ function cobrar(transf){
   // al editar, primero se devuelve el stock de la venta original
   const old = editing ? S.movements.filter(x => x.saleId===editing.saleId && !x.voided) : [];
   old.forEach(x => (x.items||[]).forEach(i => { const p = i.productId && S.products.find(q => q.id===i.productId); if(p) p.stock += i.qty; }));
-  if(!descontarStock(cart, low => confirm('Stock insuficiente en: '+low.map(l=>l.name).join(', ')+'. ¿Cobrar igual? (el stock quedará en 0)'))){ snap.forEach(([p, s]) => { p.stock = s; }); return; }
+  // con `transf` la plata ya entró (y el stock se preguntó antes de esperar): no se pregunta, el stock queda en 0
+  if(!descontarStock(cart, transf ? null : low => confirm('Stock insuficiente en: '+low.map(l=>l.name).join(', ')+'. ¿Cobrar igual? (el stock quedará en 0)'))){ snap.forEach(([p, s]) => { p.stock = s; }); return; }
   const saleId = transf ? transf.saleId : uid(), ts = editing ? editing.ts : new Date().toISOString(), sessionId = openSession().id;
   const concept = 'Venta' + (adj ? ` (${adj>0?'+':''}${adj}%)` : '');
   const parts = [{method:pay[0].method, amount:first, account:pay[0].account}, ...extra.map(p=>({method:p.method, amount:p.amount, account:p.account}))];
@@ -2304,6 +2306,9 @@ function mpIngresoLeer(){
 function mpIngresoGuardar(v){ try{ localStorage.setItem(MP_INGRESO, JSON.stringify(v)); }catch(e){} }
 function mpIngresoOlvidar(){ try{ localStorage.removeItem(MP_INGRESO); }catch(e){} }
 let mpTransf = null, mpTransfNum = 0;
+const MP_TRANSF_ESPERA = 5 * 60 * 1000;   // cuánto espera "Cobrar" a que llegue la transferencia
+const MP_TRANSF_ATRAS = 10 * 60 * 1000;   // cuánto antes de tocar "Cobrar" puede haber entrado (a veces el cliente paga primero)
+const MP_TRANSF_CADA = 8000, MP_TRANSF_CADA_MANUAL = 12000;
 // Los pagos por transferencia de la venta cargada que se pueden buscar: [{i, monto, cuenta}].
 function mpTransfPartes(){
   try{
@@ -2314,52 +2319,99 @@ function mpTransfPartes(){
       .map(({i, monto, cuenta}) => ({i, monto, cuenta}));
   }catch(e){ console.error(e); return []; }
 }
-function mpTransfHtml(){
-  const partes = mpTransfPartes();
-  if(!partes.length) return '';
-  return `<div style="margin-top:12px">${partes.map(x => `<button class="s" style="width:100%;margin-bottom:6px" onclick="mpTransfBuscar(${x.i})">Buscar la transferencia de ${fmt(x.monto)} (${esc(accLabel(x.cuenta))})</button>`).join('')}
+/* Sin otro cobro de Mercado Pago en la venta, "Cobrar" espera la transferencia (mpTransfCobrar) y "Ya lo cobré" la anota sin esperar.
+   Si la venta ya tiene un cobro con QR o posnet, "Cobrar" es de ese cobro y la transferencia se busca con un botón. */
+function mpTransfHtml(auto, partes){
+  if(!auto) return partes.length ? `<p class="mut" style="font-size:13px;margin:10px 0 0">Al tocar Cobrar se espera hasta 5 minutos la transferencia de ${fmt(partes[0].monto)} en Mercado Pago, y la venta se registra y verifica sola. "Ya lo cobré" la anota sin esperar.</p>` : '';
+  const ps = mpTransfPartes();
+  if(!ps.length) return '';
+  return `<div style="margin-top:12px">${ps.map(x => `<button class="s" style="width:100%;margin-bottom:6px" onclick="mpTransfBuscar(${x.i})">Buscar la transferencia de ${fmt(x.monto)} (${esc(accLabel(x.cuenta))})</button>`).join('')}
     <p class="mut" style="font-size:13px;margin:0">Busca el ingreso en Mercado Pago y verifica la venta. Si no aparece, igual podés cobrar: queda para verificar a mano.</p></div>`;
 }
+const mpTransfBotonesHtml = () => `<button class="s" onclick="cobrar()">Ya lo cobré</button><button class="b" onclick="mpTransfCobrar()">Cobrar</button>`;
 const mpTransfHora = f => { const d = new Date(f); return isNaN(d) ? '' : d.toLocaleString('es-AR', {day:'2-digit', month:'2-digit', hour:'2-digit', minute:'2-digit'}); };
+const mpTransfDoc = i => i.documento && i.documento.fin ? `${esc(i.documento.tipo || 'Documento')} terminado en ${esc(i.documento.fin)}` : 'sin datos del documento';
+const mpTransfOrigen = i => i.tipo==='account_fund' ? 'Desde un banco' : 'Desde otra cuenta de Mercado Pago';
+// Un ingreso se puede elegir si nadie lo usó, o si lo reservó esta misma venta en un intento anterior.
+const mpTransfUsable = (t, i, rep) => !i.usado || (!!rep && rep.cuenta===t.cuenta && rep.ingresoId===String(i.id) && i.usado.venta_id===rep.saleId);
 function mpTransfDialogoHtml(){
   const t = mpTransf, rep = mpIngresoLeer();
   const marca = `<span data-mpt="${t.n}" hidden></span>`;
-  const usable = i => !i.usado || (!!rep && rep.cuenta===t.cuenta && rep.ingresoId===i.id && i.usado.venta_id===rep.saleId);
+  const libres = t.ingresos.filter(i => mpTransfUsable(t, i, rep));
+  const quieto = t.ocupado ? ' disabled' : '';
   let cuerpo = t.error ? `<p class="out" role="alert">${esc(t.error)}</p>` : '';
+  // Esperando sola: la lista solo aparece si hay más de una posible (elige la persona).
+  const lista = t.estado==='listo' && (!t.auto || libres.length > 1);
   if(t.estado==='buscando') cuerpo += '<p class="mut">Buscando en Mercado Pago…</p>';
-  else if(t.estado==='listo'){
+  else if(lista){
+    if(t.auto) cuerpo += '<p class="mut">Hay más de una transferencia posible de ese importe: elegí la del cliente.</p>';
     cuerpo += t.ingresos.length ? t.ingresos.map(i => {
-      const id = String(i.id).replace(/\D/g, ''), doc = i.documento && i.documento.fin ? `${esc(i.documento.tipo || 'Documento')} terminado en ${esc(i.documento.fin)}` : 'sin datos del documento';
+      const id = String(i.id).replace(/\D/g, '');
       return `<div class="line"><div class="ln"><span><b>${fmt(i.monto)}</b> · ${esc(mpTransfHora(i.fecha))}</span></div>
-        <p class="mut" style="font-size:13px;margin:2px 0">${i.tipo==='account_fund' ? 'Desde un banco' : 'Desde otra cuenta de Mercado Pago'} · ${doc}</p>
-        ${usable(i) ? `<button class="b" onclick="mpTransfElegir('${id}')"${t.ocupado ? ' disabled' : ''}>Es esta: cobrar y verificar</button>` : '<p class="out" style="margin:4px 0 0">Ya se usó en otra venta.</p>'}</div>`;
+        <p class="mut" style="font-size:13px;margin:2px 0">${mpTransfOrigen(i)} · ${mpTransfDoc(i)}</p>
+        ${mpTransfUsable(t, i, rep) ? `<button class="b" onclick="mpTransfElegir('${id}')"${quieto}>Es esta: cobrar y verificar</button>` : '<p class="out" style="margin:4px 0 0">Ya se usó en otra venta.</p>'}</div>`;
     }).join('') : `<p class="mut">Todavía no aparece una transferencia de ${fmt(t.monto)} en esa cuenta. Puede demorar unos segundos: se vuelve a buscar sola.</p>`;
+  } else if(t.estado==='listo' && t.auto){
+    if(t.vencida) cuerpo += '<p class="mut">No apareció la transferencia en 5 minutos. Si el cliente ya pagó, revisá en Mercado Pago o seguí esperando. "Ya lo cobré" anota la venta sin verificar.</p>';
+    else if(libres.length) cuerpo += '<p class="mut">Transferencia encontrada: registrando la venta…</p>';
+    else cuerpo += `<p class="mut">Esperando la transferencia. Se busca sola cada ${MP_TRANSF_CADA/1000} segundos, hasta las ${esc(new Date(t.limite).toLocaleTimeString('es-AR', {hour:'2-digit', minute:'2-digit'}))}. Cuando llegue, la venta se registra y verifica sola.</p>`;
+  }
+  if(t.estado==='listo'){
     if(t.otros) cuerpo += `<p class="mut" style="font-size:13px">Hay ${t.otros} ingreso${t.otros===1 ? '' : 's'} del mismo importe que no ${t.otros===1 ? 'es' : 'son'} transferencia${t.otros===1 ? '' : 's'} (por ejemplo, cobros con QR o tarjeta).</p>`;
     if(t.incompleto) cuerpo += '<p class="out" style="font-size:13px">Hay muchos movimientos: puede faltar alguno. Revisá en Mercado Pago.</p>';
   }
-  return `${marca}<h2>Transferencia de ${fmt(t.monto)}</h2><p class="mut" style="margin-top:0">Cuenta: ${esc(accLabel(t.cuenta))}</p>${cuerpo}
-    <div class="row" style="margin-top:12px"><div><button class="s" style="width:100%" onclick="mpTransfCerrar()">Cerrar</button></div>
-    <div><button class="s" style="width:100%" onclick="mpTransfConsultar(${t.n})"${t.ocupado ? ' disabled' : ''}>Buscar de nuevo</button></div></div>`;
+  const botones = t.auto
+    ? `<div class="row" style="margin-top:12px"><div><button class="s" style="width:100%" onclick="mpTransfCerrar()">Cerrar</button></div>
+        <div><button class="s" style="width:100%" onclick="mpTransfSinVerificar()"${quieto}>Ya lo cobré</button></div>
+        <div><button class="${t.vencida ? 'b' : 's'}" style="width:100%" onclick="${t.vencida ? 'mpTransfSeguir()' : `mpTransfConsultar(${t.n})`}"${quieto}>${t.vencida ? 'Seguir esperando 5 min' : 'Buscar ahora'}</button></div></div>`
+    : `<div class="row" style="margin-top:12px"><div><button class="s" style="width:100%" onclick="mpTransfCerrar()">Cerrar</button></div>
+        <div><button class="s" style="width:100%" onclick="mpTransfConsultar(${t.n})"${quieto}>Buscar de nuevo</button></div></div>`;
+  return `${marca}<h2>${t.auto ? 'Esperando la transferencia de' : 'Transferencia de'} ${fmt(t.monto)}</h2><p class="mut" style="margin-top:0">Cuenta: ${esc(accLabel(t.cuenta))}</p>${cuerpo}${botones}`;
 }
 // Solo redibuja su propia ventana: si la persona abrió otra, no se la pisa.
 function mpTransfPintar(primera){
   if(mpTransf && (primera || (dlg.open && dlg.innerHTML.includes('data-mpt="' + mpTransf.n + '"')))) modal(mpTransfDialogoHtml());
 }
 function mpTransfCerrar(){ if(mpTransf) clearTimeout(mpTransf.timer); mpTransf = null; closeModal(); }
-function mpTransfBuscar(i){
-  const x = mpTransfPartes().find(p => p.i===i);
-  if(!x){ drawCart(); return; }
+function mpTransfNueva(x, auto){
   if(mpTransf) clearTimeout(mpTransf.timer);
-  mpTransf = {n: ++mpTransfNum, cuenta: x.cuenta, monto: x.monto, estado: 'buscando', ingresos: [], otros: 0, incompleto: false, error: '', ocupado: false, consultando: false, timer: null};
+  const ahora = Date.now();
+  mpTransf = {n: ++mpTransfNum, cuenta: x.cuenta, monto: x.monto, auto, inicio: ahora, limite: ahora + MP_TRANSF_ESPERA, vencida: false,
+    estado: 'buscando', ingresos: [], otros: 0, incompleto: false, error: '', ocupado: false, consultando: false, timer: null};
   mpTransfPintar(true);
   return mpTransfConsultar(mpTransf.n);
 }
+// "Cobrar" con una transferencia: se pregunta lo del stock, y se espera y busca sola; al aparecer, se registra y verifica.
+function mpTransfCobrar(){
+  const x = mpTransfPartes()[0];
+  if(!x){ cobrar(); return; }
+  const faltan = mpFaltaStock(cart);
+  if(faltan.length && !confirm('Stock insuficiente en: '+faltan.map(l=>l.name).join(', ')+'. ¿Cobrar igual? (el stock quedará en 0)')) return;
+  return mpTransfNueva(x, true);
+}
+// El botón de buscar a mano (cuando la venta ya tiene un cobro con QR o posnet).
+function mpTransfBuscar(i){
+  const x = mpTransfPartes().find(p => p.i===i);
+  if(!x){ drawCart(); return; }
+  return mpTransfNueva(x, false);
+}
+function mpTransfSeguir(){
+  const t = mpTransf;
+  if(!t) return;
+  t.vencida = false; t.limite = Date.now() + MP_TRANSF_ESPERA; t.estado = 'buscando'; t.error = '';
+  mpTransfPintar();
+  return mpTransfConsultar(t.n);
+}
+// El cliente ya pagó y no se espera más: la venta se anota sin verificar, como siempre.
+function mpTransfSinVerificar(){ mpTransfCerrar(); cobrar(); }
 async function mpTransfConsultar(n){
   const t = mpTransf;
   if(!t || t.n!==n || t.consultando || t.ocupado) return;
   t.consultando = true;
+  const pedido = {accion:'buscar', cuenta:t.cuenta, monto:t.monto, dias:1};
+  if(t.auto) pedido.desde = new Date(t.inicio - MP_TRANSF_ATRAS).toISOString();
   let r;
-  try{ r = await mpFuncion('mp-ingresos', {accion:'buscar', cuenta:t.cuenta, monto:t.monto, dias:1}); }catch(e){ r = {red:true}; }
+  try{ r = await mpFuncion('mp-ingresos', pedido); }catch(e){ r = {red:true}; }
   t.consultando = false;
   if(mpTransf !== t) return;
   if(r.red){ t.estado = 'error'; t.error = 'No hay conexión con el servidor. Probá de nuevo.'; }
@@ -2369,10 +2421,21 @@ async function mpTransfConsultar(n){
     t.estado = 'error'; t.error = (r.cuerpo && typeof r.cuerpo.error==='string' && r.cuerpo.error) || 'No se pudo buscar. Probá de nuevo.';
     if(r.cuerpo && r.cuerpo.codigo==='reconectar' && mp) mp.cargarEstado();
   }
-  mpTransfPintar();
-  // sigue buscando sola mientras esta ventana esté abierta
   clearTimeout(t.timer);
-  t.timer = setTimeout(() => { if(mpTransf===t && dlg.open && dlg.innerHTML.includes('data-mpt="' + t.n + '"')) mpTransfConsultar(t.n); }, 12000);
+  if(t.auto && t.estado==='listo'){
+    // Una sola posible: se registra sola. Si hay más de una, elige la persona.
+    const rep = mpIngresoLeer(), libres = t.ingresos.filter(i => mpTransfUsable(t, i, rep));
+    if(libres.length===1){ mpTransfPintar(); return mpTransfElegir(String(libres[0].id).replace(/\D/g, '')); }
+  }
+  if(t.auto && Date.now() >= t.limite){ t.vencida = true; mpTransfPintar(); return; }   // deja de buscar sola hasta "Seguir esperando"
+  mpTransfPintar();
+  t.timer = setTimeout(() => { if(mpTransf===t && dlg.open && dlg.innerHTML.includes('data-mpt="' + t.n + '"')) mpTransfConsultar(t.n); }, t.auto ? MP_TRANSF_CADA : MP_TRANSF_CADA_MANUAL);
+}
+function mpTransfRecibido(i, monto){
+  modal(`<h2 role="status">✓ Pago recibido</h2><div class="total">${fmt(monto)}</div>
+    <p class="mut">${mpTransfOrigen(i)} · ${esc(mpTransfHora(i.fecha))} · ${mpTransfDoc(i)}</p>
+    <p>La venta quedó registrada y verificada.</p>
+    <div class="row"><div><button class="b" style="width:100%" onclick="closeModal()">Listo</button></div></div>`);
 }
 async function mpTransfElegir(id){
   const t = mpTransf;
@@ -2381,6 +2444,11 @@ async function mpTransfElegir(id){
   if(!ing) return;
   const igual = () => mpTransfPartes().some(p => p.cuenta===t.cuenta && Math.abs(p.monto - t.monto) < 0.005);
   if(!igual()){ alert('La venta cambió: el importe o la cuenta ya no son los de esta búsqueda. Cerrá y buscá de nuevo.'); mpTransfCerrar(); return; }
+  // Esperando sola, el stock se preguntó antes de esperar; a mano, se pregunta acá, antes de reservar el ingreso.
+  if(!t.auto){
+    const faltan = mpFaltaStock(cart);
+    if(faltan.length && !confirm('Stock insuficiente en: '+faltan.map(l=>l.name).join(', ')+'. ¿Cobrar igual? (el stock quedará en 0)')) return;
+  }
   const rep = mpIngresoLeer(), saleId = rep && rep.ingresoId===id && rep.cuenta===t.cuenta ? rep.saleId : uid();
   mpIngresoGuardar({ingresoId: id, cuenta: t.cuenta, saleId});
   t.ocupado = true; t.error = ''; mpTransfPintar();
@@ -2392,13 +2460,15 @@ async function mpTransfElegir(id){
     if(!igual()){ t.error = 'La venta cambió mientras se confirmaba. La transferencia quedó reservada para esa venta: volvé a elegirla con la venta correcta.'; mpTransfPintar(); return; }
     mpTransfCerrar();
     cobrar({saleId, cuenta: t.cuenta, monto: t.monto, ingresoId: id});
+    if(S.movements.some(m => m.saleId===saleId && m.mpIngreso===id)) mpTransfRecibido(ing, t.monto);
     return;
   }
   if(r.status===409 && r.cuerpo && ['usado', 'no_es', 'importe'].includes(r.cuerpo.codigo)) mpIngresoOlvidar();
   t.error = r.red ? 'No hay conexión con el servidor. Probá de nuevo: si la transferencia quedó reservada, se retoma.'
     : (r.cuerpo && typeof r.cuerpo.error==='string' && r.cuerpo.error) || 'No se pudo confirmar la transferencia. Probá de nuevo.';
   mpTransfPintar();
-  mpTransfConsultar(t.n);
+  if(t.auto) t.timer = setTimeout(() => { if(mpTransf===t) mpTransfConsultar(t.n); }, MP_TRANSF_CADA);
+  else mpTransfConsultar(t.n);
 }
 
 /* --- textos de un cobro --- */
