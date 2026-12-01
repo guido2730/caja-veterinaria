@@ -125,6 +125,24 @@ export function crearRepo(db) {
         .order('created_at', { ascending: false }).limit(limite))
     },
 
+    // ---------------------------------------------------------------------
+    // Ingresos por transferencia (ingresos-mp.sql)
+    // ---------------------------------------------------------------------
+    // Los ya reservados entre esos ids de ingreso.
+    ingresosUsados: (cuenta, ids) => ejecutar('ingresosUsados',
+      db.from('mp_ingresos').select('ingreso_id, venta_id, dispositivo').eq('cuenta', cuenta).in('ingreso_id', ids)),
+
+    // -> la fila reservada, o null si ese ingreso ya estaba reservado (clave primaria).
+    async usarIngreso(fila) {
+      const { data, error } = await db.from('mp_ingresos').insert(fila).select('*').single()
+      if (error?.code === CLAVE_REPETIDA) return null
+      if (error) throw new Error(`Error de base de datos en usarIngreso (${error.code || 'sin código'})`)
+      return data
+    },
+
+    leerIngreso: (cuenta, ingresoId) => ejecutar('leerIngreso',
+      db.from('mp_ingresos').select('*').eq('cuenta', cuenta).eq('ingreso_id', ingresoId).maybeSingle()),
+
     // mp_tomar_registro (cobro-mp.sql) decide todo en un solo update.
     async tomarRegistro(id, dispositivo, forzar) {
       const ok = await ejecutar('tomarRegistro',

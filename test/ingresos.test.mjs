@@ -1,0 +1,280 @@
+// Búsqueda de ingresos por transferencia (mp-ingresos). Solo lee.
+// Correr con: node --test test/ingresos.test.mjs
+// No llama a Mercado Pago ni a Supabase: `fetch` y el repositorio son de mentira.
+import { test } from 'node:test'
+import assert from 'node:assert/strict'
+
+import { atenderIngresos } from '../supabase/functions/_shared/ingresos.js'
+import { cifrar } from '../supabase/functions/_shared/seguridad.js'
+
+const CLAVE = Buffer.alloc(32, 7).toString('base64')
+const ENV = Object.freeze({ MP_CAJA_CLAVE_CIFRADO: CLAVE, MP_CAJA_CLIENT_ID: '1', MP_CAJA_CLIENT_SECRET: 'x' })
+const AHORA = new Date('2026-12-01T12:00:00.000Z')
+const YO = '555'
+
+function conexion(extra = {}) {
+  return {
+    cuenta: 'a', mp_user_id: YO, access_token_cifrado: cifrar('token-de-prueba', CLAVE),
+    refresh_token_cifrado: cifrar('renovar', CLAVE), vence_en: '2027-03-01T00:00:00.000Z',
+    requiere_reconectar: false, ...extra,
+  }
+}
+function repoCon(fila, { usados = [], sinTabla = false } = {}) {
+  const filas = new Map(fila ? [[fila.cuenta, { ...fila }]] : [])
+  const reservas = new Map(usados.map((u) => [`a:${u.ingreso_id}`, { cuenta: 'a', ...u }]))
+  const tabla = () => { if (sinTabla) throw new Error('no existe la tabla') }
+  return {
+    escrituras: [],
+    reservas,
+    async ingresosUsados(cuenta, ids) { tabla(); return [...reservas.values()].filter((u) => u.cuenta === cuenta && ids.includes(u.ingreso_id)) },
+    async usarIngreso(f) { tabla(); const k = `${f.cuenta}:${f.ingreso_id}`; if (reservas.has(k)) return null; reservas.set(k, { ...f }); return { ...f } },
+    async leerIngreso(cuenta, id) { tabla(); return reservas.get(`${cuenta}:${id}`) ?? null },
+    async leerConexion(c) { return filas.get(c) ? { ...filas.get(c) } : null },
+    async actualizarConexion(c, cambios) { this.escrituras.push([c, cambios]); Object.assign(filas.get(c), cambios); return true },
+  }
+}
+function mpFalso(respuestas) {
+  const llamadas = []
+  const fetchImpl = async (url, opciones) => {
+    llamadas.push({ url, metodo: opciones.method, auth: opciones.headers.Authorization })
+    const r = respuestas(url)
+    return { ok: r.status >= 200 && r.status < 300, status: r.status, json: async () => r.cuerpo }
+  }
+  return { fetchImpl, llamadas }
+}
+const pago = (extra = {}) => ({
+  id: 9001, status: 'approved', operation_type: 'money_transfer', transaction_amount: 14.63, collector_id: Number(YO),
+  date_created: '2026-12-01T11:30:00.000-04:00', date_approved: '2026-12-01T11:30:01.000-04:00',
+  payer: { id: 7, email: 'secreto@ejemplo.test', first_name: 'NOMBRESECRETO',
+    identification: { type: 'DNI', number: '30123456' } },
+  ...extra,
+})
+const buscar = (r) => ({ status: 200, cuerpo: { paging: { total: r.length }, results: r } })
+const pedir = (cuerpo, { repo = repoCon(conexion()), mpf }) =>
+  atenderIngresos(cuerpo, { env: ENV, repo, fetchImpl: mpf.fetchImpl, ahora: AHORA })
+
+test('rechaza cuenta, importe, días y fecha que no sirven', async () => {
+  const mpf = mpFalso(() => buscar([]))
+  for (const malo of [
+    { cuenta: 'z', monto: 5 }, { cuenta: 'a', monto: 0 }, { cuenta: 'a', monto: -1 }, { cuenta: 'a', monto: 1.005 },
+    { cuenta: 'a', monto: '5' }, { cuenta: 'a', monto: Infinity }, { cuenta: 'a', monto: 99_999_999 },
+    { cuenta: 'a', monto: 5, dias: 0 }, { cuenta: 'a', monto: 5, dias: 8 }, { cuenta: 'a', monto: 5, dias: 1.5 },
+    { cuenta: 'a', monto: 5, desde: 'ayer' }, { cuenta: 'a', monto: 5, desde: 5 }, null,
+  ]) {
+    const r = await pedir(malo, { mpf })
+    assert.equal(r.status, 400, JSON.stringify(malo))
+  }
+  assert.equal(mpf.llamadas.length, 0, 'sin pedido válido no se consulta nada')
+})
+
+test('sin conexión o con el permiso vencido pide conectar, sin consultar ingresos', async () => {
+  const mpf = mpFalso(() => buscar([]))
+  const a = await pedir({ cuenta: 'a', monto: 5 }, { repo: repoCon(null), mpf })
+  assert.deepEqual([a.status, a.cuerpo.codigo], [409, 'sin_conexion'])
+  const b = await pedir({ cuenta: 'a', monto: 5 }, { repo: repoCon(conexion({ requiere_reconectar: true })), mpf })
+  assert.deepEqual([b.status, b.cuerpo.codigo], [409, 'reconectar'])
+  assert.equal(mpf.llamadas.length, 0)
+})
+
+test('hace un solo GET con el token de la cuenta y pide las últimas 24 horas', async () => {
+  const mpf = mpFalso(() => buscar([]))
+  await pedir({ cuenta: 'a', monto: 14.63 }, { mpf })
+  assert.equal(mpf.llamadas.length, 1)
+  const [l] = mpf.llamadas
+  assert.equal(l.metodo, 'GET')
+  assert.equal(l.auth, 'Bearer token-de-prueba')
+  assert.ok(l.url.startsWith('https://api.mercadopago.com/v1/payments/search?'))
+  assert.ok(l.url.includes('begin_date=NOW-1DAYS') && l.url.includes('end_date=NOW') && l.url.includes('limit=100'))
+  await pedir({ cuenta: 'a', monto: 14.63, dias: 3 }, { mpf })
+  assert.ok(mpf.llamadas[1].url.includes('begin_date=NOW-3DAYS'))
+})
+
+test('devuelve solo transferencias aprobadas que entraron, del mismo importe', async () => {
+  const mpf = mpFalso(() => buscar([
+    pago(),
+    pago({ id: 2, operation_type: 'account_fund', payment_type_id: 'bank_transfer' }),
+    pago({ id: 3, collector_id: 999 }),                       // entró a otra cuenta
+    pago({ id: 4, collector_id: undefined, collector: { id: 999 } }),
+    pago({ id: 5, status: 'pending' }),
+    pago({ id: 6, status: 'refunded' }),
+    pago({ id: 7, transaction_amount: 14.64 }),
+    pago({ id: 8, operation_type: 'regular_payment' }),        // una venta con tarjeta o QR: no es transferencia
+    pago({ id: 10, collector_id: undefined, collector: { id: Number(YO) } }),
+    null,
+  ]))
+  const r = await pedir({ cuenta: 'a', monto: 14.63 }, { mpf })
+  assert.equal(r.status, 200)
+  assert.deepEqual(r.cuerpo.ingresos.map((i) => i.id), ['9001', '2', '10'])
+  assert.deepEqual(r.cuerpo.ingresos.map((i) => i.tipo), ['money_transfer', 'account_fund', 'money_transfer'])
+  assert.equal(r.cuerpo.otros, 1)
+  assert.equal(r.cuerpo.incompleto, false)
+  assert.deepEqual(r.cuerpo.ingresos[0], {
+    id: '9001', fecha: '2026-12-01T11:30:01.000-04:00', monto: 14.63, tipo: 'money_transfer',
+    documento: { tipo: 'DNI', fin: '456' }, usado: null,
+  })
+})
+
+test('nunca devuelve nombres, mails ni el documento completo', async () => {
+  const mpf = mpFalso(() => buscar([pago()]))
+  const r = await pedir({ cuenta: 'a', monto: 14.63 }, { mpf })
+  const texto = JSON.stringify(r)
+  for (const secreto of ['secreto@ejemplo.test', 'NOMBRESECRETO', '30123456', '30123']) assert.ok(!texto.includes(secreto), secreto)
+})
+
+test('un documento corto o ausente no muestra cifras', async () => {
+  const mpf = mpFalso(() => buscar([pago({ payer: { identification: { type: 'DNI', number: '123' } } }), pago({ id: 2, payer: null })]))
+  const r = await pedir({ cuenta: 'a', monto: 14.63 }, { mpf })
+  assert.deepEqual(r.cuerpo.ingresos.map((i) => i.documento.fin), [null, null])
+})
+
+test('compara el importe en centavos, sin errores de redondeo', async () => {
+  const mpf = mpFalso(() => buscar([pago({ transaction_amount: 0.3 }), pago({ id: 2, transaction_amount: 0.30000000000000004 })]))
+  const r = await pedir({ cuenta: 'a', monto: 0.3 }, { mpf })
+  assert.equal(r.cuerpo.ingresos.length, 2)
+})
+
+test('"desde" deja afuera lo anterior', async () => {
+  const mpf = mpFalso(() => buscar([
+    pago({ id: 1, date_approved: '2026-12-01T11:30:01.000-04:00' }),   // 15:30 UTC
+    pago({ id: 2, date_approved: '2026-12-01T08:00:00.000-04:00' }),   // 12:00 UTC
+  ]))
+  const r = await pedir({ cuenta: 'a', monto: 14.63, desde: '2026-12-01T14:00:00.000Z' }, { mpf })
+  assert.deepEqual(r.cuerpo.ingresos.map((i) => i.id), ['1'])
+})
+
+test('avisa si hay más movimientos que los que se pidieron', async () => {
+  const mpf = mpFalso(() => ({ status: 200, cuerpo: { paging: { total: 250 }, results: [pago()] } }))
+  const r = await pedir({ cuenta: 'a', monto: 14.63 }, { mpf })
+  assert.equal(r.cuerpo.incompleto, true)
+  const sinTotal = mpFalso(() => ({ status: 200, cuerpo: { results: [] } }))
+  assert.equal((await pedir({ cuenta: 'a', monto: 14.63 }, { mpf: sinTotal })).cuerpo.incompleto, true)
+})
+
+test('un rechazo de la búsqueda dice el código y no marca la cuenta', async () => {
+  const repo = repoCon(conexion())
+  const mpf = mpFalso(() => ({ status: 403, cuerpo: { message: 'forbidden' } }))
+  const r = await pedir({ cuenta: 'a', monto: 5 }, { repo, mpf })
+  assert.equal(r.status, 502)
+  assert.match(r.cuerpo.error, /403/)
+  assert.equal(repo.escrituras.length, 0)
+})
+
+test('un 401 confirmado pide reconectar; si /users/me anda, es solo un error', async () => {
+  const repo = repoCon(conexion())
+  const revocado = mpFalso(() => ({ status: 401, cuerpo: {} }))
+  const a = await pedir({ cuenta: 'a', monto: 5 }, { repo, mpf: revocado })
+  assert.deepEqual([a.status, a.cuerpo.codigo], [409, 'reconectar'])
+  assert.equal(repo.escrituras.length, 1)
+
+  const repo2 = repoCon(conexion())
+  const rechazoSuelto = mpFalso((url) => (url.endsWith('/users/me') ? { status: 200, cuerpo: {} } : { status: 401, cuerpo: {} }))
+  const b = await pedir({ cuenta: 'a', monto: 5 }, { repo: repo2, mpf: rechazoSuelto })
+  assert.equal(b.status, 502)
+  assert.equal(repo2.escrituras.length, 0)
+})
+
+test('sin respuesta de Mercado Pago o con una respuesta rara no inventa ingresos', async () => {
+  const caido = { fetchImpl: async () => { throw new Error('red') }, llamadas: [] }
+  const a = await pedir({ cuenta: 'a', monto: 5 }, { mpf: caido })
+  assert.equal(a.status, 502)
+  const raro = mpFalso(() => ({ status: 200, cuerpo: { results: 'no' } }))
+  const b = await pedir({ cuenta: 'a', monto: 5 }, { mpf: raro })
+  assert.equal(b.status, 502)
+})
+
+// ---------------------------------------------------------------------------
+// Ingresos ya usados y reserva (accion 'usar')
+// ---------------------------------------------------------------------------
+test('buscar marca los ingresos que ya se usaron en una venta', async () => {
+  const repo = repoCon(conexion(), { usados: [{ ingreso_id: '2', venta_id: 'venta-1', dispositivo: 'caja-1' }] })
+  const mpf = mpFalso(() => buscar([pago(), pago({ id: 2 })]))
+  const r = await pedir({ cuenta: 'a', monto: 14.63 }, { repo, mpf })
+  assert.deepEqual(r.cuerpo.ingresos.map((i) => [i.id, i.usado]), [['9001', null], ['2', { venta_id: 'venta-1', dispositivo: 'caja-1' }]])
+})
+
+test('buscar sin la tabla instalada explica qué falta y no inventa ingresos libres', async () => {
+  const repo = repoCon(conexion(), { sinTabla: true })
+  const mpf = mpFalso(() => buscar([pago()]))
+  const r = await pedir({ cuenta: 'a', monto: 14.63 }, { repo, mpf })
+  assert.equal(r.status, 503)
+  assert.match(r.cuerpo.error, /mp_ingresos/)
+})
+
+test('una accion que no existe se rechaza', async () => {
+  const r = await pedir({ cuenta: 'a', accion: 'borrar', monto: 5 }, { mpf: mpFalso(() => buscar([])) })
+  assert.equal(r.status, 400)
+  const r2 = await pedir({ cuenta: 'a', accion: 'constructor', monto: 5 }, { mpf: mpFalso(() => buscar([])) })
+  assert.equal(r2.status, 400)
+})
+
+const USAR = { accion: 'usar', cuenta: 'a', ingreso_id: '9001', monto: 14.63, venta_id: 'venta-1', dispositivo: 'caja-1' }
+const unPago = (extra) => mpFalso((url) => (url.endsWith('/v1/payments/9001') ? { status: 200, cuerpo: pago(extra) } : { status: 404, cuerpo: {} }))
+
+test('usar reserva el ingreso para una venta, después de mirarlo en Mercado Pago', async () => {
+  const repo = repoCon(conexion())
+  const mpf = unPago()
+  const r = await pedir(USAR, { repo, mpf })
+  assert.equal(r.status, 200)
+  assert.equal(r.cuerpo.ok, true)
+  assert.equal(mpf.llamadas.length, 1)
+  assert.equal(mpf.llamadas[0].metodo, 'GET')
+  assert.equal(mpf.llamadas[0].url, 'https://api.mercadopago.com/v1/payments/9001')
+  assert.deepEqual([...repo.reservas.values()].map((f) => [f.cuenta, f.ingreso_id, f.venta_id, f.dispositivo, f.monto, f.usado_en]),
+    [['a', '9001', 'venta-1', 'caja-1', 14.63, AHORA.toISOString()]])
+})
+
+test('usar dos veces para la misma venta responde bien; para otra venta, 409 usado', async () => {
+  const repo = repoCon(conexion())
+  assert.equal((await pedir(USAR, { repo, mpf: unPago() })).status, 200)
+  const igual = await pedir(USAR, { repo, mpf: unPago() })
+  assert.deepEqual([igual.status, igual.cuerpo.repetido], [200, true])
+  const otra = await pedir({ ...USAR, venta_id: 'venta-2', dispositivo: 'caja-2' }, { repo, mpf: unPago() })
+  assert.deepEqual([otra.status, otra.cuerpo.codigo], [409, 'usado'])
+  assert.equal(repo.reservas.size, 1)
+  assert.equal([...repo.reservas.values()][0].venta_id, 'venta-1')
+})
+
+test('usar no reserva lo que no es una transferencia aprobada que entró a esa cuenta, con ese importe', async () => {
+  for (const [extra, codigo] of [
+    [{ status: 'pending' }, 'no_es'], [{ status: 'refunded' }, 'no_es'], [{ operation_type: 'regular_payment' }, 'no_es'],
+    [{ collector_id: 999 }, 'no_es'], [{ id: 12 }, 'no_es'], [{ transaction_amount: 14.64 }, 'importe'],
+  ]) {
+    const repo = repoCon(conexion())
+    const r = await pedir(USAR, { repo, mpf: unPago(extra) })
+    assert.deepEqual([r.status, r.cuerpo.codigo], [409, codigo], JSON.stringify(extra))
+    assert.equal(repo.reservas.size, 0)
+  }
+})
+
+test('usar valida lo que recibe antes de consultar nada', async () => {
+  const mpf = unPago()
+  for (const malo of [
+    { ...USAR, ingreso_id: '9001/../x' }, { ...USAR, ingreso_id: 9001 }, { ...USAR, ingreso_id: '' },
+    { ...USAR, monto: 0 }, { ...USAR, venta_id: 'con espacio' }, { ...USAR, venta_id: undefined },
+    { ...USAR, dispositivo: 'a'.repeat(65) }, { ...USAR, dispositivo: undefined },
+  ]) {
+    assert.equal((await pedir(malo, { mpf })).status, 400, JSON.stringify(malo))
+  }
+  assert.equal(mpf.llamadas.length, 0)
+})
+
+test('usar: ingreso inexistente, sin respuesta, sin tabla y permiso vencido', async () => {
+  const noExiste = mpFalso(() => ({ status: 404, cuerpo: {} }))
+  assert.equal((await pedir(USAR, { mpf: noExiste })).status, 404)
+  const caido = { fetchImpl: async () => { throw new Error('red') }, llamadas: [] }
+  assert.equal((await pedir(USAR, { mpf: caido })).status, 502)
+  const sinTabla = await pedir(USAR, { repo: repoCon(conexion(), { sinTabla: true }), mpf: unPago() })
+  assert.equal(sinTabla.status, 503)
+  const vencido = await pedir(USAR, { repo: repoCon(conexion({ requiere_reconectar: true })), mpf: unPago() })
+  assert.deepEqual([vencido.status, vencido.cuerpo.codigo], [409, 'reconectar'])
+})
+
+test('usar deja una sola reserva aunque lleguen dos pedidos a la vez de dispositivos distintos', async () => {
+  const repo = repoCon(conexion())
+  const [a, b] = await Promise.all([
+    pedir(USAR, { repo, mpf: unPago() }),
+    pedir({ ...USAR, venta_id: 'venta-2', dispositivo: 'caja-2' }, { repo, mpf: unPago() }),
+  ])
+  assert.deepEqual([a.status, b.status].sort(), [200, 409])
+  assert.equal(repo.reservas.size, 1)
+})

@@ -22,3 +22,6 @@ verify_jwt = false
 
 [functions.mp-webhook]
 verify_jwt = false
+
+[functions.mp-ingresos]
+verify_jwt = false

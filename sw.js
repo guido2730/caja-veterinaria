@@ -1,6 +1,6 @@
 // Primero red (para recibir actualizaciones) y, si no hay internet, lo guardado.
 // Solo se cachean los archivos de la app y la librería de acceso; las llamadas a la base nunca.
-const CACHE = 'caja-v34';
+const CACHE = 'caja-v36';
 const FILES = ['./', './index.html', './manifest.webmanifest', './icon-192.png', './icon-512.png', './icon-maskable.png', './logo-cash.svg', './vendor/supabase-js-2.58.0.js', './cobro-mp.js', './cobro-flujo.js'];
 const CDN = ['fonts.googleapis.com', 'fonts.gstatic.com'];
 

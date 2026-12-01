@@ -1027,7 +1027,7 @@ function cancelEdit(){
 function anular(id){
   const m = S.movements.find(x => x.id===id); if(!m) return;
   const group = m.saleId ? S.movements.filter(x => x.saleId===m.saleId) : [m];
-  const devolucion = group.some(x => x.mpCobro) ? '\n\nAnular no devuelve la plata. La devolución se hace desde Mercado Pago.' : '';
+  const devolucion = group.some(x => x.mpCobro || x.mpIngreso) ? '\n\nAnular no devuelve la plata. La devolución se hace desde Mercado Pago.' : '';
   if(!confirm((m.saleId ? '¿Anular esta venta completa? Se devuelve el stock.' : '¿Anular este movimiento?') + devolucion)) return;
   group.forEach(x => { x.voided = true; (x.items||[]).forEach(i => { if(i.productId){ const p = S.products.find(q => q.id===i.productId); if(p) p.stock += i.qty; } }); });
   persist('movements'); persist('products'); render();
@@ -1199,7 +1199,7 @@ function drawCart(){
       ${p.method!=='efectivo' ? `<div><select aria-label="Cuenta de cobro" onchange="pay[${i}].account=this.value">${aopts(p.account||defAcc())}</select></div>` : ''}
       <div>${i===0?`<input disabled value="${fmt(total-rest)}">`:`<input inputmode="decimal" value="${p.amount||''}" placeholder="Monto" onchange="pay[${i}].amount=num(this.value);drawCart()">`}</div>
       ${i?`<div class="fit"><button class="d" onclick="pay.splice(${i},1);drawCart()">✕</button></div>`:''}</div>`).join('')}
-    <button class="s" onclick="pay.push({method:'tarjeta',amount:0});drawCart()">+ Dividir pago</button></div>${auto ? mpAutoHtml(auto) : ''}
+    <button class="s" onclick="pay.push({method:'tarjeta',amount:0});drawCart()">+ Dividir pago</button></div>${auto ? mpAutoHtml(auto) : ''}${mpTransfHtml()}
     <div class="pay"><div><div class="total">${fmt(total)}</div>${adj?`<div class="mut">Subtotal ${fmt(sub)} · ajuste ${adj>0?'+':''}${adj}%</div>`:''}</div>
     <div class="fit acts${auto ? ' mpacts' : ''}"><button class="s cancel" onclick="cancelSale()">Cancelar</button>${auto ? mpBotonesHtml(auto) : `<button class="b" onclick="cobrar()">${editing ? 'Guardar cambios' : 'Cobrar'}</button>`}</div></div>` : '<div class="empty">Escaneá un producto o agregá un servicio</div>');
   if(first){ box.classList.remove('print'); void box.offsetWidth; box.classList.add('print'); }
@@ -1238,8 +1238,12 @@ function descontarStock(lines, seguir, log){
   lines.forEach(l => { if(l.productId){ const p=S.products.find(x=>x.id===l.productId); if(p) p.stock=Math.max(0,p.stock-l.qty); } });
   return true;
 }
-function cobrar(){
+/* `transf` (solo lo manda mpTransfElegir): { saleId, cuenta, monto, ingresoId } = una transferencia que Mercado Pago ya mostró y que
+   ya quedó reservada para esta venta. El pago por transferencia de esa cuenta y ese importe queda verificado, con el número de la
+   operación. Si la venta no se guarda (por ejemplo, no se acepta el stock insuficiente) la reserva sigue anotada y se retoma. */
+function cobrar(transf){
   if(!cart.length) return;
+  if(!transf || typeof transf !== 'object') transf = null;
   // pudo verificarse sola mientras se la editaba: un total ya cobrado no cambia
   if(editing && S.movements.some(x => x.saleId===editing.saleId && !x.voided && mpVerificada(x))){
     alert('Esa venta se verificó con Mercado Pago mientras la editabas: no se puede editar. Se descartan los cambios.'); cancelEdit(); return;
@@ -1253,18 +1257,23 @@ function cobrar(){
   const old = editing ? S.movements.filter(x => x.saleId===editing.saleId && !x.voided) : [];
   old.forEach(x => (x.items||[]).forEach(i => { const p = i.productId && S.products.find(q => q.id===i.productId); if(p) p.stock += i.qty; }));
   if(!descontarStock(cart, low => confirm('Stock insuficiente en: '+low.map(l=>l.name).join(', ')+'. ¿Cobrar igual? (el stock quedará en 0)'))){ snap.forEach(([p, s]) => { p.stock = s; }); return; }
-  const saleId = uid(), ts = editing ? editing.ts : new Date().toISOString(), sessionId = openSession().id;
+  const saleId = transf ? transf.saleId : uid(), ts = editing ? editing.ts : new Date().toISOString(), sessionId = openSession().id;
   const concept = 'Venta' + (adj ? ` (${adj>0?'+':''}${adj}%)` : '');
   const parts = [{method:pay[0].method, amount:first, account:pay[0].account}, ...extra.map(p=>({method:p.method, amount:p.amount, account:p.account}))];
   old.forEach(x => { x.voided = true; x.voidedByEdit = true; });
+  let transfUsada = false;
   parts.forEach((p,i) => {
     const acc = p.method!=='efectivo' ? (p.account||defAcc()) : '';
     const prev = old.find(o => o.verified && o.method===p.method && (o.account||'')===acc && o.amount===p.amount);
+    const deLaTransf = !!transf && !transfUsada && p.method==='transferencia' && acc===transf.cuenta && Math.abs(p.amount - transf.monto) < 0.005;
+    if(deLaTransf) transfUsada = true;
     S.movements.push({id:uid(), ts, type:'ingreso', concept, amount:p.amount, method:p.method, account:acc, sessionId, saleId, who:who.trim(),
       items: i===0 ? cart.map(l=>({productId:l.productId,name:l.name,price:l.price,qty:l.qty})) : [],
-      ...(editing ? {edited:true} : {}), ...(prev ? {verified:true, verifiedAt:prev.verifiedAt} : {})});
+      ...(editing ? {edited:true} : {}), ...(prev ? {verified:true, verifiedAt:prev.verifiedAt} : {}),
+      ...(deLaTransf ? {verified:true, verifiedAt:new Date().toISOString(), mpIngreso:transf.ingresoId} : {})});
   });
   persist('products'); persist('movements');
+  if(transf) mpIngresoOlvidar();
   editing=null; cart=[]; pay=[{method:'efectivo',amount:0}]; adj=0; who=''; render();
 }
 
@@ -2225,7 +2234,7 @@ function mpVuelta(){
 }
 
 /* --- ventas --- */
-const mpVerificada = m => !!(m.mpCobro && m.verified);   // la verificó Mercado Pago: ni se edita ni se destilda
+const mpVerificada = m => !!((m.mpCobro || m.mpIngreso) && m.verified);   // la verificó Mercado Pago (cobro o transferencia): ni se edita ni se destilda
 const mpVentaFija = m => mpVerificada(m) || (!!m.saleId && S.movements.some(x => x.saleId===m.saleId && !x.voided && mpVerificada(x)));
 function mpConectada(k){ try{ return !!mp && mp.conectada(k); }catch(e){ return false; } }
 
@@ -2281,6 +2290,116 @@ async function mpCobrarAuto(otraVenta){
   else if(r.tipo==='existente') mpDlgExistente(r);
 }
 function mpOtraVenta(){ closeModal(); return mpCobrarAuto(mpFrenados); }
+
+/* --- transferencia: buscar el ingreso en Mercado Pago ---
+   La venta se cobra como siempre. Para verificarla sola, se busca en Mercado Pago el ingreso del mismo importe en la cuenta elegida:
+   la persona toca "Es esta" y ese ingreso queda reservado para esta venta (una sola vez, también entre dispositivos). Sin internet, sin
+   la cuenta conectada o sin las funciones, no aparece nada y se cobra a mano como siempre. La reserva en curso se anota en este
+   dispositivo (caja_mp_ingreso) para repetirla con la misma venta si la venta no llega a guardarse. */
+const MP_INGRESO = 'caja_mp_ingreso';
+function mpIngresoLeer(){
+  try{ const v = JSON.parse(localStorage.getItem(MP_INGRESO) || 'null'); return v && typeof v.ingresoId==='string' && typeof v.saleId==='string' && typeof v.cuenta==='string' ? v : null; }
+  catch(e){ return null; }
+}
+function mpIngresoGuardar(v){ try{ localStorage.setItem(MP_INGRESO, JSON.stringify(v)); }catch(e){} }
+function mpIngresoOlvidar(){ try{ localStorage.removeItem(MP_INGRESO); }catch(e){} }
+let mpTransf = null, mpTransfNum = 0;
+// Los pagos por transferencia de la venta cargada que se pueden buscar: [{i, monto, cuenta}].
+function mpTransfPartes(){
+  try{
+    if(!mp || editing || !cart.length || !user || loggingOut || !navigator.onLine || !openSession()) return [];
+    const resto = pay.slice(1).filter(p => p.amount>0).reduce((a,p) => a+p.amount, 0), total = totals().total;
+    return pay.map((p,i) => ({i, monto: i===0 ? r2(total - resto) : p.amount, cuenta: p.account || defAcc(), metodo: p.method}))
+      .filter(x => x.metodo==='transferencia' && x.monto>0 && mpConectada(x.cuenta))
+      .map(({i, monto, cuenta}) => ({i, monto, cuenta}));
+  }catch(e){ console.error(e); return []; }
+}
+function mpTransfHtml(){
+  const partes = mpTransfPartes();
+  if(!partes.length) return '';
+  return `<div style="margin-top:12px">${partes.map(x => `<button class="s" style="width:100%;margin-bottom:6px" onclick="mpTransfBuscar(${x.i})">Buscar la transferencia de ${fmt(x.monto)} (${esc(accLabel(x.cuenta))})</button>`).join('')}
+    <p class="mut" style="font-size:13px;margin:0">Busca el ingreso en Mercado Pago y verifica la venta. Si no aparece, igual podés cobrar: queda para verificar a mano.</p></div>`;
+}
+const mpTransfHora = f => { const d = new Date(f); return isNaN(d) ? '' : d.toLocaleString('es-AR', {day:'2-digit', month:'2-digit', hour:'2-digit', minute:'2-digit'}); };
+function mpTransfDialogoHtml(){
+  const t = mpTransf, rep = mpIngresoLeer();
+  const marca = `<span data-mpt="${t.n}" hidden></span>`;
+  const usable = i => !i.usado || (!!rep && rep.cuenta===t.cuenta && rep.ingresoId===i.id && i.usado.venta_id===rep.saleId);
+  let cuerpo = t.error ? `<p class="out" role="alert">${esc(t.error)}</p>` : '';
+  if(t.estado==='buscando') cuerpo += '<p class="mut">Buscando en Mercado Pago…</p>';
+  else if(t.estado==='listo'){
+    cuerpo += t.ingresos.length ? t.ingresos.map(i => {
+      const id = String(i.id).replace(/\D/g, ''), doc = i.documento && i.documento.fin ? `${esc(i.documento.tipo || 'Documento')} terminado en ${esc(i.documento.fin)}` : 'sin datos del documento';
+      return `<div class="line"><div class="ln"><span><b>${fmt(i.monto)}</b> · ${esc(mpTransfHora(i.fecha))}</span></div>
+        <p class="mut" style="font-size:13px;margin:2px 0">${i.tipo==='account_fund' ? 'Desde un banco' : 'Desde otra cuenta de Mercado Pago'} · ${doc}</p>
+        ${usable(i) ? `<button class="b" onclick="mpTransfElegir('${id}')"${t.ocupado ? ' disabled' : ''}>Es esta: cobrar y verificar</button>` : '<p class="out" style="margin:4px 0 0">Ya se usó en otra venta.</p>'}</div>`;
+    }).join('') : `<p class="mut">Todavía no aparece una transferencia de ${fmt(t.monto)} en esa cuenta. Puede demorar unos segundos: se vuelve a buscar sola.</p>`;
+    if(t.otros) cuerpo += `<p class="mut" style="font-size:13px">Hay ${t.otros} ingreso${t.otros===1 ? '' : 's'} del mismo importe que no ${t.otros===1 ? 'es' : 'son'} transferencia${t.otros===1 ? '' : 's'} (por ejemplo, cobros con QR o tarjeta).</p>`;
+    if(t.incompleto) cuerpo += '<p class="out" style="font-size:13px">Hay muchos movimientos: puede faltar alguno. Revisá en Mercado Pago.</p>';
+  }
+  return `${marca}<h2>Transferencia de ${fmt(t.monto)}</h2><p class="mut" style="margin-top:0">Cuenta: ${esc(accLabel(t.cuenta))}</p>${cuerpo}
+    <div class="row" style="margin-top:12px"><div><button class="s" style="width:100%" onclick="mpTransfCerrar()">Cerrar</button></div>
+    <div><button class="s" style="width:100%" onclick="mpTransfConsultar(${t.n})"${t.ocupado ? ' disabled' : ''}>Buscar de nuevo</button></div></div>`;
+}
+// Solo redibuja su propia ventana: si la persona abrió otra, no se la pisa.
+function mpTransfPintar(primera){
+  if(mpTransf && (primera || (dlg.open && dlg.innerHTML.includes('data-mpt="' + mpTransf.n + '"')))) modal(mpTransfDialogoHtml());
+}
+function mpTransfCerrar(){ if(mpTransf) clearTimeout(mpTransf.timer); mpTransf = null; closeModal(); }
+function mpTransfBuscar(i){
+  const x = mpTransfPartes().find(p => p.i===i);
+  if(!x){ drawCart(); return; }
+  if(mpTransf) clearTimeout(mpTransf.timer);
+  mpTransf = {n: ++mpTransfNum, cuenta: x.cuenta, monto: x.monto, estado: 'buscando', ingresos: [], otros: 0, incompleto: false, error: '', ocupado: false, consultando: false, timer: null};
+  mpTransfPintar(true);
+  return mpTransfConsultar(mpTransf.n);
+}
+async function mpTransfConsultar(n){
+  const t = mpTransf;
+  if(!t || t.n!==n || t.consultando || t.ocupado) return;
+  t.consultando = true;
+  let r;
+  try{ r = await mpFuncion('mp-ingresos', {accion:'buscar', cuenta:t.cuenta, monto:t.monto, dias:1}); }catch(e){ r = {red:true}; }
+  t.consultando = false;
+  if(mpTransf !== t) return;
+  if(r.red){ t.estado = 'error'; t.error = 'No hay conexión con el servidor. Probá de nuevo.'; }
+  else if(r.status===200 && r.cuerpo && Array.isArray(r.cuerpo.ingresos)){
+    t.estado = 'listo'; t.error = ''; t.ingresos = r.cuerpo.ingresos; t.otros = +r.cuerpo.otros || 0; t.incompleto = !!r.cuerpo.incompleto;
+  } else {
+    t.estado = 'error'; t.error = (r.cuerpo && typeof r.cuerpo.error==='string' && r.cuerpo.error) || 'No se pudo buscar. Probá de nuevo.';
+    if(r.cuerpo && r.cuerpo.codigo==='reconectar' && mp) mp.cargarEstado();
+  }
+  mpTransfPintar();
+  // sigue buscando sola mientras esta ventana esté abierta
+  clearTimeout(t.timer);
+  t.timer = setTimeout(() => { if(mpTransf===t && dlg.open && dlg.innerHTML.includes('data-mpt="' + t.n + '"')) mpTransfConsultar(t.n); }, 12000);
+}
+async function mpTransfElegir(id){
+  const t = mpTransf;
+  if(!t || t.ocupado || t.consultando) return;
+  const ing = t.ingresos.find(i => String(i.id)===id);
+  if(!ing) return;
+  const igual = () => mpTransfPartes().some(p => p.cuenta===t.cuenta && Math.abs(p.monto - t.monto) < 0.005);
+  if(!igual()){ alert('La venta cambió: el importe o la cuenta ya no son los de esta búsqueda. Cerrá y buscá de nuevo.'); mpTransfCerrar(); return; }
+  const rep = mpIngresoLeer(), saleId = rep && rep.ingresoId===id && rep.cuenta===t.cuenta ? rep.saleId : uid();
+  mpIngresoGuardar({ingresoId: id, cuenta: t.cuenta, saleId});
+  t.ocupado = true; t.error = ''; mpTransfPintar();
+  let r;
+  try{ r = await mpFuncion('mp-ingresos', {accion:'usar', cuenta:t.cuenta, ingreso_id:id, monto:t.monto, venta_id:saleId, dispositivo:mpDispositivo()}); }catch(e){ r = {red:true}; }
+  t.ocupado = false;
+  if(mpTransf !== t) return;
+  if(r.status===200 && r.cuerpo && r.cuerpo.ok===true){
+    if(!igual()){ t.error = 'La venta cambió mientras se confirmaba. La transferencia quedó reservada para esa venta: volvé a elegirla con la venta correcta.'; mpTransfPintar(); return; }
+    mpTransfCerrar();
+    cobrar({saleId, cuenta: t.cuenta, monto: t.monto, ingresoId: id});
+    return;
+  }
+  if(r.status===409 && r.cuerpo && ['usado', 'no_es', 'importe'].includes(r.cuerpo.codigo)) mpIngresoOlvidar();
+  t.error = r.red ? 'No hay conexión con el servidor. Probá de nuevo: si la transferencia quedó reservada, se retoma.'
+    : (r.cuerpo && typeof r.cuerpo.error==='string' && r.cuerpo.error) || 'No se pudo confirmar la transferencia. Probá de nuevo.';
+  mpTransfPintar();
+  mpTransfConsultar(t.n);
+}
 
 /* --- textos de un cobro --- */
 const mpId = id => String(id).replace(/[^\w-]/g, '');

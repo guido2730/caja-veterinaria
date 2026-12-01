@@ -60,7 +60,7 @@ test('index.html y sw.js: cobro-mp.js se carga antes del script de la app y qued
   assert.match(sw, /'\.\/cobro-flujo\.js'/)
   const flujo = HTML.indexOf('<script src="cobro-flujo.js"></script>')
   assert.ok(flujo > regla && app > flujo)
-  assert.match(sw, /const CACHE = 'caja-v34';/)
+  assert.match(sw, /const CACHE = 'caja-v36';/)
 })
 
 // sw.js sin red: `guardado` es lo que hay en la caché.
