@@ -498,6 +498,9 @@ const CON_TOKEN = {
     if (r.status === 412) {
       return falla(409, 'Mercado Pago no permite el cambio: esa caja ya tiene otro posnet en modo PDV.')
     }
+    if (r.status === 403) {
+      return falla(409, 'Mercado Pago no dejó cambiar el modo (403): el posnet puede no tener sucursal y caja asociadas, o la aplicación no tener habilitado Point. Revisalo en el panel de Mercado Pago.')
+    }
     const confirmado = r.ok && Array.isArray(r.data?.terminals)
       && r.data.terminals.some((t) => t?.id === id && t.operating_mode === modo)
     if (!confirmado) {

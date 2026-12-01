@@ -1084,23 +1084,66 @@ test('caja QR: listar, advertir antes de elegir una existente, y crear', async (
   app.cerrar()
 })
 
-test('posnet: solo el que ya está en PDV se puede usar; la app no cambia modos ni ofrece STANDALONE', async () => {
+test('posnet: se puede pasar a PDV y volver a modo normal, con confirmación y solo entre esos dos modos', async () => {
   const servidor = servidorFalso()
   servidor.respuestas.listar_terminales = () => ({ status: 200, cuerpo: { terminales: [{ id: 'T-PDV', modo: 'PDV', elegida: false }, { id: 'T-STAND', modo: 'STANDALONE', elegida: false }, { id: 'T-OTRO', modo: 'SELF_SERVICE', elegida: false }] } })
   servidor.respuestas.modo_terminal = () => ({ status: 200, cuerpo: { ok: true, terminalId: 'T-PDV' } })
-  const app = await abrir({ servidor })
+  let acepta = false
+  const app = await abrir({ servidor, confirmar: (t) => (/modo PDV|modo normal/.test(t) ? acepta : true) })
+  const cambios = () => app.cobros.otras.filter((x) => x.accion === 'modo_terminal')
   await app.run(`mpTerminales('b')`)
   const d = app.html('#dlg')
+  assert.equal([...d.matchAll(/Pasar a modo PDV/g)].length, 1, 'solo el que está en modo normal')
+  assert.equal([...d.matchAll(/Volver a modo normal/g)].length, 2, 'una en el texto y un botón, solo en el que está en PDV')
   assert.equal([...d.matchAll(/Usar este posnet/g)].length, 1)
-  assert.match(d, /no pasa un posnet a modo PDV/)
-  assert.match(d, /todavía no se sabe cómo volverlo atrás/)
+  assert.match(d, /Modo normal: cobra por su cuenta/)
+  assert.match(d, /Modo PDV: cobra solo lo que manda la caja/)
+  assert.match(d, /Este modo no se cambia desde acá/)
   manejadoresValidos(app, d)
+  // modos que no corresponden: no se pide nada
+  acepta = true
+  await app.run(`mpModoTerminal(2, 'PDV')`)           // otro modo
+  await app.run(`mpModoTerminal(0, 'PDV')`)           // ya está en PDV
+  await app.run(`mpModoTerminal(1, 'STANDALONE')`)    // ya está en modo normal
+  await app.run(`mpModoTerminal(1, 'SELF_SERVICE')`)  // modo no permitido
+  assert.equal(cambios().length, 0)
+  // sin confirmar no cambia nada
+  acepta = false
+  await app.run(`mpModoTerminal(1, 'PDV')`)
+  assert.equal(cambios().length, 0)
+  assert.ok(app.confirms.some((t) => /NO cobra por su cuenta/.test(t)))
+  // a PDV
+  acepta = true
+  await app.run(`mpModoTerminal(1, 'PDV')`)
+  assert.deepEqual(cambios()[0], { nombre: 'mp-config', accion: 'modo_terminal', cuenta: 'b', terminal_id: 'T-STAND', modo: 'PDV' })
+  assert.ok(app.avisos.some((a) => /quedó en modo PDV.*Reiniciá el posnet/.test(a)))
+  // de vuelta a modo normal
+  await app.run(`mpTerminales('b')`)
+  await app.run(`mpModoTerminal(0, 'STANDALONE')`)
+  assert.deepEqual(cambios()[1], { nombre: 'mp-config', accion: 'modo_terminal', cuenta: 'b', terminal_id: 'T-PDV', modo: 'STANDALONE' })
+  assert.ok(app.avisos.some((a) => /volvió a modo normal.*Reiniciá el posnet/.test(a)))
+  assert.ok(app.confirms.some((t) => /Volver el posnet a modo normal/.test(t)))
+  // usar el que ya está en PDV sigue igual
+  await app.run(`mpTerminales('b')`)
   await app.run('mpUsarTerminal(1)')
   await app.run('mpUsarTerminal(2)')
-  assert.ok(!app.cobros.otras.some((x) => x.accion === 'modo_terminal'))
+  assert.equal(cambios().length, 2)
   await app.run('mpUsarTerminal(0)')
-  assert.deepEqual(app.cobros.otras.find((x) => x.accion === 'modo_terminal'), { nombre: 'mp-config', accion: 'modo_terminal', cuenta: 'b', terminal_id: 'T-PDV', modo: 'PDV' })
-  assert.doesNotMatch(scriptDeApp(HTML), /modo\s*:\s*'STANDALONE'/)
+  assert.deepEqual(cambios()[2], { nombre: 'mp-config', accion: 'modo_terminal', cuenta: 'b', terminal_id: 'T-PDV', modo: 'PDV' })
+  app.cerrar()
+})
+
+test('posnet: con un cobro en espera en esa cuenta no se cambia el modo', async () => {
+  const servidor = servidorFalso()
+  servidor.respuestas.listar_terminales = () => ({ status: 200, cuerpo: { terminales: [{ id: 'T-STAND', modo: 'STANDALONE', elegida: false }] } })
+  const app = await abrir({ servidor })
+  app.run(CARRITO('qr', 'b'))
+  await app.run('mpCobrarAuto()')
+  assert.ok(app.run('mp.pendiente()'), 'hay una espera en la cuenta b')
+  await app.run(`mpTerminales('b')`)
+  await app.run(`mpModoTerminal(0, 'PDV')`)
+  assert.ok(app.avisos.some((a) => /cobro en espera en esa cuenta/.test(a)))
+  assert.ok(!app.cobros.otras.some((x) => x.accion === 'modo_terminal'))
   app.cerrar()
 })
 

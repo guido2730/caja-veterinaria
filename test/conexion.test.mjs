@@ -747,6 +747,7 @@ test('modo_terminal: si Mercado Pago no confirma el modo, no guarda', async () =
   const casos = [
     [[500, {}], 502],
     [[412, {}], 409],
+    [[403, {}], 409],
     [caida, 502],
     [[200, {}], 502],
     [[200, { terminals: [{ id: 'T1', operating_mode: 'STANDALONE' }] }], 502],

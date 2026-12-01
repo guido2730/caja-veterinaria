@@ -2849,7 +2849,7 @@ async function mpCajas(k){
     <button class="b" onclick="mpCrearCaja()">Crear caja</button></details>${mpCerrarDlgBtn}`);
 }
 // Un cambio de caja o de posnet: de a uno, con el error del servidor a la vista.
-async function mpCambiarConfig(datos){
+async function mpCambiarConfig(datos, avisoAlTerminar){
   if(mpGuardando) return;
   mpGuardando = true;
   const msg = t => { const e = $('#mpmsg'); if(e) e.textContent = t; };
@@ -2859,6 +2859,7 @@ async function mpCambiarConfig(datos){
     if(r.status!==200){ msg(mpErrorDe(r, MP_SIN_RESPUESTA)); return; }
     closeModal();
     await mpRecargarCuentas();
+    if(avisoAlTerminar) alert(avisoAlTerminar);
   } finally { mpGuardando = false; }
 }
 function mpElegirCaja(i){
@@ -2880,13 +2881,34 @@ async function mpTerminales(k){
   const lista = r.status===200 && r.cuerpo && Array.isArray(r.cuerpo.terminales) ? r.cuerpo.terminales : null;
   mpCfg = {cuenta:k, cajas:[], terminales:lista || []};
   modal(`<h2>${titulo}</h2>
-    <p class="mut" style="margin-top:0">Para cobrar desde acá, el posnet tiene que estar ya en modo PDV. Esta app no pasa un posnet a modo PDV: todavía no se sabe cómo volverlo atrás.</p>
-    ${!lista ? `<p class="out">${esc(mpErrorDe(r, MP_SIN_RESPUESTA))}</p>` : lista.length ? lista.map((t, i) => `<div class="line"><div class="ln"><span style="overflow-wrap:anywhere">${esc(t.id)}</span>${t.modo!=='PDV' ? '' : t.elegida ? '<span class="tag">Elegido</span>' : `<button class="s" onclick="mpUsarTerminal(${i})">Usar este posnet</button>`}</div><p class="mut" style="margin:4px 0 0;font-size:13px">Modo ${esc(t.modo || 'desconocido')}${t.modo==='PDV' ? '' : ': no se puede usar desde acá'}</p></div>`).join('') : '<p class="mut">La cuenta no tiene posnets vinculados.</p>'}
+    <p class="mut" style="margin-top:0">El posnet puede estar en <b>modo normal</b> (cobra por su cuenta: escribís el importe ahí) o en <b>modo PDV</b> (cobra solo lo que manda la caja). En PDV no se puede cobrar a mano en el posnet: "Volver a modo normal" lo deja como antes. Hacé el cambio con el negocio cerrado y reiniciá el posnet después.</p>
+    ${!lista ? `<p class="out">${esc(mpErrorDe(r, MP_SIN_RESPUESTA))}</p>` : lista.length ? lista.map((t, i) => `<div class="line"><div class="ln"><span style="overflow-wrap:anywhere">${esc(t.id)}</span>${t.modo==='PDV' && t.elegida ? '<span class="tag">Elegido</span>' : ''}</div>
+      <p class="mut" style="margin:4px 0 0;font-size:13px">${esc(mpModoTexto(t.modo))}</p>
+      ${t.modo==='STANDALONE' ? `<div class="row" style="margin-top:8px">${mpBoton('Pasar a modo PDV', `mpModoTerminal(${i}, 'PDV')`)}</div>`
+        : t.modo==='PDV' ? `<div class="row" style="margin-top:8px">${t.elegida ? '' : mpBoton('Usar este posnet', `mpUsarTerminal(${i})`)}${mpBoton('Volver a modo normal', `mpModoTerminal(${i}, 'STANDALONE')`, false, 'd')}</div>`
+        : '<p class="mut" style="margin:4px 0 0;font-size:13px">Este modo no se cambia desde acá.</p>'}</div>`).join('') : '<p class="mut">La cuenta no tiene posnets vinculados.</p>'}
     <div id="mpmsg" class="out" role="status" style="margin:8px 0"></div>${mpCerrarDlgBtn}`);
 }
 function mpUsarTerminal(i){
   const t = mpCfg.terminales[i]; if(!t || t.modo!=='PDV') return;
   return mpCambiarConfig({accion:'modo_terminal', cuenta:mpCfg.cuenta, terminal_id:t.id, modo:'PDV'});
+}
+const mpModoTexto = m => m==='PDV' ? 'Modo PDV: cobra solo lo que manda la caja' : m==='STANDALONE' ? 'Modo normal: cobra por su cuenta' : 'Modo ' + (m || 'desconocido');
+/* Pasa un posnet de modo normal (STANDALONE) a PDV, o lo devuelve. Solo entre esos dos y solo desde el modo contrario; con confirmación,
+   y no con un cobro en espera en esa cuenta (el servidor tampoco lo deja con un cobro abierto). */
+function mpModoTerminal(i, modo){
+  const t = mpCfg.terminales[i];
+  if(!t || !((modo==='PDV' && t.modo==='STANDALONE') || (modo==='STANDALONE' && t.modo==='PDV'))) return;
+  const p = mp && mp.pendiente();
+  if(p && p.datos.cuenta===mpCfg.cuenta){ alert('Hay un cobro en espera en esa cuenta. Terminalo o cancelalo antes de cambiar el posnet.'); return; }
+  const pregunta = modo==='PDV'
+    ? '⚠ Pasar el posnet a modo PDV\n\nMientras esté en PDV, este posnet NO cobra por su cuenta: cada cobro tiene que salir de la caja. Para volver a cobrar en el posnet, usá "Volver a modo normal" acá.\n\nHacelo con el negocio cerrado. Después hay que reiniciar el posnet.\n\n¿Pasarlo a modo PDV?'
+    : 'Volver el posnet a modo normal\n\nEl posnet vuelve a cobrar por su cuenta y deja de recibir cobros de la caja: la tarjeta se cobra ahí y se anota con "Ya lo cobré". Después hay que reiniciar el posnet.\n\n¿Volver a modo normal?';
+  if(!confirm(pregunta)) return;
+  const aviso = modo==='PDV'
+    ? 'Listo: el posnet quedó en modo PDV. Reiniciá el posnet para completar el cambio. Si no te deja cobrar, usá "Volver a modo normal".'
+    : 'Listo: el posnet volvió a modo normal. Reiniciá el posnet para completar el cambio.';
+  return mpCambiarConfig({accion:'modo_terminal', cuenta:mpCfg.cuenta, terminal_id:t.id, modo}, aviso);
 }
 
 boot();
