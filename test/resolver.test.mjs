@@ -9,7 +9,7 @@ import assert from 'node:assert/strict'
 import { createHmac } from 'node:crypto'
 
 import {
-  atenderCobros, atenderWebhook, crearResolver, formaCobro, normalizarVenta,
+  atenderCobros, atenderWebhook, crearResolver, detalleDeRechazo, formaCobro, normalizarVenta,
 } from '../supabase/functions/_shared/resolver.js'
 import { atenderConfig } from '../supabase/functions/_shared/conexion.js'
 import { servirConSesion, servirWebhook } from '../supabase/functions/_shared/http.js'
@@ -466,8 +466,28 @@ test('crear: si Mercado Pago lo rechaza queda fallido y libera el lugar', async 
   assert.equal(r.status, 502)
   assert.equal(r.cuerpo.cobro.estado, 'fallido')
   assert.ok(r.cuerpo.error)
+  assert.match(r.cuerpo.error, /Mercado Pago, código 404: pos_not_found/, 'dice qué respondió Mercado Pago')
   delete ctx.f.sobre['POST /v1/orders']
   assert.equal((await ctx.cobros(pedidoQr())).status, 201)
+})
+
+test('detalleDeRechazo: solo código y mensajes cortos y limpios de la respuesta de error de Mercado Pago', () => {
+  assert.equal(detalleDeRechazo(400, { errors: [{ code: 'invalid_terminal', message: 'Terminal not found' }] }),
+    ' (Mercado Pago, código 400: invalid_terminal · Terminal not found)')
+  assert.equal(detalleDeRechazo(403, { message: 'forbidden', error: 'forbidden', cause: [{ code: 123, description: 'Sin permiso' }] }),
+    ' (Mercado Pago, código 403: 123 · Sin permiso · forbidden)')
+  assert.equal(detalleDeRechazo(500, null), ' (Mercado Pago, código 500)')
+  // el nombre de la propiedad que no se aceptó, sin su valor
+  assert.equal(detalleDeRechazo(400, { errors: [{ code: 'property_value', message: 'Invalid value for property', details: ['config.point.terminal_id', { field: 'expiration_time', value: 'PT10M' }] }] }),
+    ' (Mercado Pago, código 400: property_value · Invalid value for property · config.point.terminal_id · expiration_time)')
+  assert.equal(detalleDeRechazo(undefined, 'texto'), ' (Mercado Pago, código ?)')
+  // lo raro se descarta, el largo se corta y hay un máximo de partes
+  const sucio = detalleDeRechazo(400, { errors: [{ code: '<b>x</b>"@;', message: 'a'.repeat(500) }, { code: 'c1' }, { code: 'c2' }, { code: 'c3' }] })
+  assert.ok(!/[<>"@]/.test(sucio))
+  assert.ok(sucio.length < 400)
+  assert.ok(sucio.split(' · ').length <= 5)
+  // nunca objetos anidados ni el pedido
+  assert.equal(detalleDeRechazo(400, { errors: [{ code: { secreto: 'abc' }, message: ['x'] }], token: 'secreto' }), ' (Mercado Pago, código 400)')
 })
 
 test('crear: si Mercado Pago no responde queda creando, y verificar repite el mismo pedido con la misma clave', async () => {

@@ -22,6 +22,27 @@ import { ID_DISPOSITIVO } from './repo.js'
 import { firmaValida } from './seguridad.js'
 
 const MIN = 60 * 1000
+// Lo que dice Mercado Pago de un rechazo, para poder entenderlo: solo el código de estado y los códigos y mensajes cortos de su
+// respuesta de error. Nunca el pedido, la clave ni los datos de la venta. Los caracteres raros se descartan.
+export function detalleDeRechazo(status, data) {
+  const partes = []
+  const agregar = (v) => {
+    const t = typeof v === 'string' || typeof v === 'number' ? String(v).replace(/[^\p{L}\p{N} _.,:;()/-]/gu, '').trim().slice(0, 120) : ''
+    if (t) partes.push(t)
+  }
+  if (data && typeof data === 'object') {
+    // `details` suele nombrar la propiedad que no se aceptó (por ejemplo config.point.terminal_id): solo su nombre, nunca su valor.
+    const campos = (lista) => { for (const d of Array.isArray(lista) ? lista.slice(0, 3) : []) { agregar(d && typeof d === 'object' ? (d.field ?? d.property ?? d.name) : d) } }
+    for (const e of Array.isArray(data.errors) ? data.errors.slice(0, 3) : []) { agregar(e?.code); agregar(e?.message); campos(e?.details) }
+    for (const c of Array.isArray(data.cause) ? data.cause.slice(0, 3) : []) { agregar(c?.code); agregar(c?.description) }
+    campos(data.details)
+    agregar(data.error)
+    agregar(data.message)
+  }
+  const unicas = [...new Set(partes)].slice(0, 6)
+  return ` (Mercado Pago, código ${Number.isInteger(status) ? status : '?'}${unicas.length ? ': ' + unicas.join(' · ') : ''})`
+}
+
 // El mismo vencimiento que manda armarOrder (PT10M).
 const VIDA_COBRO_MS = 10 * MIN
 // Un cobro que quedó en 'creando' sin order se pidió por última vez antes de
@@ -67,6 +88,7 @@ const MENSAJES = Object.freeze({
   noCoincide: 'La order de Mercado Pago no coincide con este cobro. Revisalo en Mercado Pago.',
   otroUsuario: 'La cuenta quedó conectada con otro usuario de Mercado Pago, no con el que creó este cobro. Revisalo en Mercado Pago.',
   rechazado: 'Mercado Pago rechazó el cobro. Revisá la caja QR o el posnet de esa cuenta.',
+  // (se le suma el detalle de detalleDeRechazo)
   sinConfirmar: 'Mercado Pago todavía no confirmó el cobro. Tocá "Verificar" en un momento.',
   sinSaber: 'Todavía no se sabe si Mercado Pago tomó el cobro. Probá de nuevo en unos minutos.',
   noCancelo: 'Mercado Pago no permitió cancelar el cobro.',
@@ -347,7 +369,7 @@ export function crearResolver({
       : [400, 404, 422].includes(r.status))
     if (rechazo) {
       const final = await cambiar(c, (a) => (sinOrder(a) ? { estado: 'fallido' } : null))
-      return revocado ? fallaMp(final, true) : resultado(502, final, { error: MENSAJES.rechazado })
+      return revocado ? fallaMp(final, true) : resultado(502, final, { error: MENSAJES.rechazado + detalleDeRechazo(r.status, r.data) })
     }
     if (revocado) return fallaMp(c, true)
     return primero ? resultado(201, c, { aviso: MENSAJES.sinConfirmar }) : fallaMp(c, false)
