@@ -13,6 +13,7 @@
 - Backend: Supabase (`supabase/schema.sql`).
 - En el dispositivo todo vive en IndexedDB (base `caja_meta`, almacén `kv`): tablas en `data:<tabla>`, estado de sincronización en `map:<tabla>`, fotos en `foto:<id>`. `localStorage` queda solo para preferencias y como respaldo si IndexedDB no está disponible; `storeInit()` migra los datos viejos.
 - Las fotos de productos se sincronizan por la tabla `photos`.
+- Transferencias y facturación: `mp_pagadores` (`supabase/pagadores-mp.sql`) es la libreta de clientes fijos (CUIT y condición de IVA) por cuenta; se reconoce al pagador por `ext:`/`cta:` del banco pagador. Al registrar una transferencia como venta, `mp-ingresos` avisa al facturador (`FACTURADOR_URL`, `FACTURADOR_SECRETO`, `FACTURADOR_EMISORES`; sin ellas no avisa) y marca `avisado_en` en `mp_ingresos`; los avisos fallidos se reintentan (últimos 3 días). Sin CUIT en la libreta se factura a Consumidor Final. Para activarlo sin duplicar, ver `RESUMEN.md` del facturador.
 - Borrar los datos del sitio en el teléfono puede perder datos locales no sincronizados.
 
 ## Librerías
