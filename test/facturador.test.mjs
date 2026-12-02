@@ -48,3 +48,12 @@ test('avisarVenta devuelve false si el facturador no responde a tiempo', async (
   assert.equal(await avisarVenta({ ...DATOS, esperaMs: 50 }, colgado), false)
   assert.ok(Date.now() - t0 < 2000)
 })
+
+test('avisarVenta no manda el secreto por http ni sigue redirecciones', async () => {
+  let llamadas = 0
+  assert.equal(await avisarVenta({ ...DATOS, url: 'http://facturador.test' }, async () => { llamadas++; return { ok: true } }), false)
+  assert.equal(llamadas, 0, 'con una URL sin https no sale ninguna llamada')
+  let opciones
+  await avisarVenta(DATOS, async (u, o) => { opciones = o; return { ok: true } })
+  assert.equal(opciones.redirect, 'error', 'una redirección no se sigue: el secreto no sale del facturador')
+})

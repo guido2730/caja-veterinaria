@@ -20,9 +20,12 @@ export function emisoresDeEntorno(texto) {
 
 // -> true solo con respuesta 2xx. `esperaMs` existe para poder probar el tiempo máximo.
 export async function avisarVenta({ url, secreto, pagoId, cuenta, cuit, condicionIVA, esperaMs = ESPERA_MS }, fetchImpl = fetch) {
+  // El secreto viaja en un header: solo por https y sin seguir redirecciones.
+  if (!/^https:\/\//i.test(String(url))) return false
   try {
     const res = await fetchImpl(`${String(url).replace(/\/+$/, '')}/api/venta-confirmada`, {
       method: 'POST',
+      redirect: 'error',
       headers: { 'Content-Type': 'application/json', 'x-caja-secreto': secreto },
       body: JSON.stringify({ pago_id: pagoId, cuenta, cuit: cuit ?? null, condicion_iva: condicionIVA ?? null }),
       signal: AbortSignal.timeout(esperaMs),
