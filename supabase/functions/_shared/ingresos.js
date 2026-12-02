@@ -6,7 +6,7 @@
 import { confirmarRevocacion, esCuenta, tokenDeCuenta } from './conexion.js'
 import { avisarVenta, emisoresDeEntorno } from './facturador.js'
 import { mp } from './mp.js'
-import { clavePagador } from './pagadores.js'
+import { CLAVE_PAGADOR, CONDICIONES_IVA, clavePagador, cuitValido, nombrePagador } from './pagadores.js'
 
 const respuesta = (status, cuerpo) => ({ status, cuerpo })
 const falla = (status, error, codigo) => respuesta(status, codigo ? { error, codigo } : { error })
@@ -16,6 +16,7 @@ const ERRORES_DE_TOKEN = {
   reconectar: [409, 'El permiso de Mercado Pago venció o se quitó. Volvé a conectar la cuenta.'],
   transitorio: [503, 'No se pudo renovar el permiso de Mercado Pago. Probá de nuevo en un rato.'],
 }
+const SIN_LIBRETA = 'No se pudo usar la libreta de pagadores. Revisá que esté instalada la tabla mp_pagadores (pagadores-mp.sql).'
 const SIN_TABLA = 'No se pudo consultar los ingresos ya usados. Revisá que esté instalada la tabla mp_ingresos (ingresos-mp.sql).'
 
 // Lo que vimos en una cuenta real: `money_transfer` (desde otra cuenta de Mercado Pago) y
@@ -200,7 +201,93 @@ async function usar(cuerpo, deps) {
   }
 }
 
-const ACCIONES = { buscar, usar }
+// -----------------------------------------------------------------------------------------------
+// Libreta de pagadores: clientes fijos que transfieren desde otro banco. Mercado Pago no da su CUIT;
+// se carga una vez y la caja lo manda al facturador en cada venta de esa cuenta de origen.
+// -----------------------------------------------------------------------------------------------
+const MAX_PAGADORES = 30
+const CONDICIONES_VALIDAS = CONDICIONES_IVA.map((c) => c.id)
+
+// { cuenta, dias? (1 a 7, por defecto 7) }
+// -> { pagadores: [{ clave | null, nombre | null, ultimo: { id, fecha, monto }, asignado: { cuit, condicion_iva } | null }], incompleto }
+async function pagadores(cuerpo, deps) {
+  const cuenta = cuerpo.cuenta
+  const dias = cuerpo.dias === undefined ? MAX_DIAS : cuerpo.dias
+  if (!Number.isInteger(dias) || dias < 1 || dias > MAX_DIAS) return falla(400, 'Los días tienen que ser de 1 a 7.')
+
+  const sesionMp = await tokenDeCuenta(cuenta, deps)
+  if (sesionMp.error) return falla(...ERRORES_DE_TOKEN[sesionMp.error], sesionMp.error)
+
+  const ruta = '/v1/payments/search?sort=date_created&criteria=desc&range=date_created'
+    + `&begin_date=NOW-${dias}DAYS&end_date=NOW&limit=${POR_PAGINA}`
+  const r = await mp(sesionMp.token, 'GET', ruta, { fetchImpl: deps.fetchImpl })
+  if (!r.ok || !Array.isArray(r.data?.results)) {
+    return fallaDeMp(r, cuenta, sesionMp, deps, 'Mercado Pago no dejó consultar los ingresos')
+  }
+
+  let libreta
+  try {
+    libreta = new Map((await deps.repo.listarPagadores(cuenta)).map((f) => [f.clave, { cuit: f.cuit, condicion_iva: f.condicion_iva }]))
+  } catch {
+    return falla(503, SIN_LIBRETA)
+  }
+
+  const fechaDe = (p) => p.date_approved || p.date_created
+  const recientes = r.data.results
+    .filter((p) => p && typeof p === 'object' && esDeEstaCuenta(p, sesionMp.conexion) && esTransferenciaAprobada(p))
+    .sort((a, b) => Date.parse(fechaDe(b)) - Date.parse(fechaDe(a)))
+
+  const vistas = new Set()
+  const filas = []
+  for (const p of recientes) {
+    const clave = clavePagador(p)
+    if (clave) {
+      if (vistas.has(clave)) continue
+      vistas.add(clave)
+    }
+    filas.push({
+      clave,
+      nombre: nombrePagador(p),
+      ultimo: { id: String(p.id), fecha: fechaDe(p), monto: Number(p.transaction_amount) },
+      asignado: clave ? (libreta.get(clave) ?? null) : null,
+    })
+    if (filas.length >= MAX_PAGADORES) break
+  }
+  const total = Number(r.data.paging?.total)
+  return respuesta(200, { pagadores: filas, incompleto: !(total <= POR_PAGINA) })
+}
+
+// { cuenta, clave, nombre?, cuit, condicion_iva } -> { ok: true }. Los mensajes no repiten el CUIT ni el nombre.
+async function asignarPagador(cuerpo, deps) {
+  if (typeof cuerpo.clave !== 'string' || !CLAVE_PAGADOR.test(cuerpo.clave)) return falla(400, 'El pagador no es válido.')
+  if (typeof cuerpo.cuit !== 'string' || !cuitValido(cuerpo.cuit)) return falla(400, 'El CUIT no es válido.')
+  if (!CONDICIONES_VALIDAS.includes(cuerpo.condicion_iva)) return falla(400, 'La condición frente al IVA no es válida.')
+  if (cuerpo.nombre !== undefined && cuerpo.nombre !== null && (typeof cuerpo.nombre !== 'string' || cuerpo.nombre.trim().length > 80)) {
+    return falla(400, 'El nombre no es válido.')
+  }
+  try {
+    await deps.repo.guardarPagador({
+      cuenta: cuerpo.cuenta, clave: cuerpo.clave, nombre: cuerpo.nombre?.trim() || null,
+      cuit: cuerpo.cuit.replace(/\D/g, ''), condicion_iva: cuerpo.condicion_iva,
+    })
+  } catch {
+    return falla(503, SIN_LIBRETA)
+  }
+  return respuesta(200, { ok: true })
+}
+
+// { cuenta, clave } -> { ok: true }
+async function quitarPagador(cuerpo, deps) {
+  if (typeof cuerpo.clave !== 'string' || !CLAVE_PAGADOR.test(cuerpo.clave)) return falla(400, 'El pagador no es válido.')
+  try {
+    await deps.repo.borrarPagador(cuerpo.cuenta, cuerpo.clave)
+  } catch {
+    return falla(503, SIN_LIBRETA)
+  }
+  return respuesta(200, { ok: true })
+}
+
+const ACCIONES = { buscar, usar, pagadores, asignar_pagador: asignarPagador, quitar_pagador: quitarPagador }
 
 export async function atenderIngresos(cuerpo, deps) {
   const accion = cuerpo?.accion ?? 'buscar'

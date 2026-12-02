@@ -387,3 +387,92 @@ test('si la libreta no se puede leer, usar igual reserva y avisa sin CUIT', asyn
   assert.equal(r.status, 200)
   assert.equal(fachada.avisos[0].cuerpo.cuit, null)
 })
+
+// --- libreta de pagadores --------------------------------------------------------------------------
+const transf = (id, clave, nombre, extra = {}) => pago({
+  id, operation_type: 'money_transfer', transaction_amount: 1000 + Number(id),
+  point_of_interaction: { transaction_data: { bank_info: { payer: { ...(clave ? { external_account_id: clave } : {}), long_name: nombre } } } },
+  ...extra,
+})
+const LISTA = { accion: 'pagadores', cuenta: 'a' }
+
+test('pagadores agrupa por cuenta de origen, deja al más nuevo y marca a los clientes fijos', async () => {
+  const mpf = mpFalso(() => buscar([
+    transf(3, 'x-1', 'Ana Perez', { date_approved: '2026-12-01T12:00:00.000-04:00' }),
+    transf(2, 'y-2', 'Beto Gomez'),
+    transf(1, 'x-1', 'Ana Perez', { date_approved: '2026-11-30T12:00:00.000-04:00' }),
+  ]))
+  const repo = repoCon(conexion(), { pagadores: [{ clave: 'ext:x-1', nombre: 'Ana Perez', cuit: '20111111112', condicion_iva: 6 }] })
+  const r = await pedir(LISTA, { repo, mpf })
+  assert.equal(r.status, 200)
+  assert.equal(r.cuerpo.pagadores.length, 2)
+  const ana = r.cuerpo.pagadores.find((x) => x.clave === 'ext:x-1')
+  assert.equal(ana.nombre, 'Ana Perez')
+  assert.equal(ana.ultimo.id, '3')
+  assert.deepEqual(ana.asignado, { cuit: '20111111112', condicion_iva: 6 })
+  assert.equal(r.cuerpo.pagadores.find((x) => x.clave === 'ext:y-2').asignado, null)
+})
+
+test('pagadores: una transferencia sin identificador sale como fila sin clave, una por movimiento', async () => {
+  const mpf = mpFalso(() => buscar([transf(1, null, 'Sin Id'), transf(2, null, 'Sin Id')]))
+  const r = await pedir(LISTA, { repo: repoCon(conexion()), mpf })
+  assert.equal(r.cuerpo.pagadores.length, 2)
+  assert.ok(r.cuerpo.pagadores.every((x) => x.clave === null && x.asignado === null))
+})
+
+test('pagadores ignora lo que no es una transferencia aprobada que entró a esa cuenta', async () => {
+  const mpf = mpFalso(() => buscar([
+    transf(1, 'a-1', 'Ok'),
+    transf(2, 'b-2', 'Ajena', { collector_id: 777 }),
+    transf(3, 'c-3', 'Rechazada', { status: 'rejected' }),
+    transf(4, 'd-4', 'Otra operacion', { operation_type: 'regular_payment' }),
+  ]))
+  const r = await pedir(LISTA, { repo: repoCon(conexion()), mpf })
+  assert.deepEqual(r.cuerpo.pagadores.map((x) => x.clave), ['ext:a-1'])
+})
+
+test('pagadores: sin conexión o con el permiso vencido pide conectar', async () => {
+  const mpf = mpFalso(() => buscar([]))
+  const r = await pedir(LISTA, { repo: repoCon(null), mpf })
+  assert.deepEqual([r.status, r.cuerpo.codigo], [409, 'sin_conexion'])
+})
+
+const ASIGNAR = { accion: 'asignar_pagador', cuenta: 'a', clave: 'ext:x-1', nombre: 'Ana Perez', cuit: '20-11111111-2', condicion_iva: 6 }
+
+test('asignar_pagador guarda a un cliente fijo con el CUIT solo en dígitos', async () => {
+  const repo = repoCon(conexion())
+  const r = await pedir(ASIGNAR, { repo, mpf: mpFalso(() => buscar([])) })
+  assert.deepEqual([r.status, r.cuerpo.ok], [200, true])
+  assert.deepEqual(repo.libreta.get('a:ext:x-1'), { cuenta: 'a', clave: 'ext:x-1', nombre: 'Ana Perez', cuit: '20111111112', condicion_iva: 6 })
+})
+
+test('asignar_pagador rechaza CUIT inválido, clave mal formada y condición fuera de lista', async () => {
+  const repo = repoCon(conexion())
+  const mpf = mpFalso(() => buscar([]))
+  for (const malo of [
+    { cuit: '20111111111' }, { cuit: 20111111112 }, { clave: 'ext:con espacio' }, { clave: 'otra:x' }, { clave: null },
+    { condicion_iva: 2 }, { condicion_iva: '6' }, { nombre: 'n'.repeat(81) },
+  ]) {
+    const r = await pedir({ ...ASIGNAR, ...malo }, { repo, mpf })
+    assert.equal(r.status, 400, JSON.stringify(malo))
+    assert.ok(!JSON.stringify(r.cuerpo).includes('2011'), 'el error no repite el CUIT')
+  }
+  assert.equal(repo.libreta.size, 0)
+})
+
+test('quitar_pagador borra al cliente fijo de esa cuenta', async () => {
+  const repo = repoCon(conexion(), { pagadores: [{ clave: 'ext:x-1', cuit: '20111111112', condicion_iva: 6 }] })
+  const r = await pedir({ accion: 'quitar_pagador', cuenta: 'a', clave: 'ext:x-1' }, { repo, mpf: mpFalso(() => buscar([])) })
+  assert.deepEqual([r.status, r.cuerpo.ok], [200, true])
+  assert.equal(repo.libreta.size, 0)
+  const mala = await pedir({ accion: 'quitar_pagador', cuenta: 'a', clave: 'x' }, { repo, mpf: mpFalso(() => buscar([])) })
+  assert.equal(mala.status, 400)
+})
+
+test('la libreta sin la tabla instalada explica qué falta', async () => {
+  const repo = repoCon(conexion())
+  repo.guardarPagador = async () => { throw new Error('no existe la tabla') }
+  const r = await pedir(ASIGNAR, { repo, mpf: mpFalso(() => buscar([])) })
+  assert.equal(r.status, 503)
+  assert.match(r.cuerpo.error, /pagadores-mp\.sql/)
+})
