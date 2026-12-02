@@ -143,6 +143,35 @@ export function crearRepo(db) {
     leerIngreso: (cuenta, ingresoId) => ejecutar('leerIngreso',
       db.from('mp_ingresos').select('*').eq('cuenta', cuenta).eq('ingreso_id', ingresoId).maybeSingle()),
 
+    // ---------------------------------------------------------------------
+    // Libreta de pagadores y aviso al facturador (pagadores-mp.sql)
+    // ---------------------------------------------------------------------
+    listarPagadores: (cuenta) => ejecutar('listarPagadores',
+      db.from('mp_pagadores').select('clave, nombre, cuit, condicion_iva').eq('cuenta', cuenta)),
+
+    leerPagador: (cuenta, clave) => ejecutar('leerPagador',
+      db.from('mp_pagadores').select('nombre, cuit, condicion_iva').eq('cuenta', cuenta).eq('clave', clave).maybeSingle()),
+
+    async guardarPagador(fila) {
+      await ejecutar('guardarPagador', db.from('mp_pagadores').upsert(fila, { onConflict: 'cuenta,clave' }))
+    },
+
+    async borrarPagador(cuenta, clave) {
+      await ejecutar('borrarPagador', db.from('mp_pagadores').delete().eq('cuenta', cuenta).eq('clave', clave))
+    },
+
+    // Los ingresos reservados para una venta cuyo aviso al facturador todavía no salió, los más viejos primero.
+    ingresosSinAvisar: (cuenta, desdeIso, limite) => ejecutar('ingresosSinAvisar',
+      db.from('mp_ingresos').select('ingreso_id, aviso_emisor, aviso_cuit, aviso_condicion')
+        .eq('cuenta', cuenta).not('aviso_emisor', 'is', null).is('avisado_en', null)
+        .gte('usado_en', desdeIso).order('usado_en', { ascending: true }).limit(limite)),
+
+    // Solo si todavía no estaba avisado: un doble marcado no cambia la fecha.
+    async marcarAvisado(cuenta, ingresoId, ahoraIso) {
+      await ejecutar('marcarAvisado', db.from('mp_ingresos').update({ avisado_en: ahoraIso })
+        .eq('cuenta', cuenta).eq('ingreso_id', ingresoId).is('avisado_en', null))
+    },
+
     // mp_tomar_registro (cobro-mp.sql) decide todo en un solo update.
     async tomarRegistro(id, dispositivo, forzar) {
       const ok = await ejecutar('tomarRegistro',

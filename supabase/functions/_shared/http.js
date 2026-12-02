@@ -46,9 +46,16 @@ const esValido = (comprobar) => {
   }
 }
 
+// Opcionales: sin ellas la caja no avisa nada al facturador (ver facturador.js). No se exigen.
+const OPCIONALES = ['FACTURADOR_URL', 'FACTURADOR_SECRETO', 'FACTURADOR_EMISORES']
+
 // -> { env } | { error }. El error nombra los secretos, nunca sus valores.
 function leerSecretos(leer, nombres) {
   const env = Object.fromEntries(nombres.map((n) => [n, leer(n)]))
+  for (const n of OPCIONALES) {
+    const valor = leer(n)
+    if (valor) env[n] = valor
+  }
   const faltan = nombres.filter((n) => !env[n])
   if (faltan.length) return { error: `Falta configurar el servidor: ${faltan.join(', ')}.` }
 
