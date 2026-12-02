@@ -4,7 +4,9 @@
 // No crea ni cambia nada en Mercado Pago. Devuelve lo mínimo para reconocer la transferencia:
 // nunca nombres, mails ni el documento completo de quien la hizo.
 import { confirmarRevocacion, esCuenta, tokenDeCuenta } from './conexion.js'
+import { avisarVenta, emisoresDeEntorno } from './facturador.js'
 import { mp } from './mp.js'
+import { clavePagador } from './pagadores.js'
 
 const respuesta = (status, cuerpo) => ({ status, cuerpo })
 const falla = (status, error, codigo) => respuesta(status, codigo ? { error, codigo } : { error })
@@ -24,6 +26,40 @@ const MAX_DIAS = 7
 const MAX_IMPORTE = 10_000_000
 const ID_INGRESO = /^\d{1,20}$/
 const ID_CORTO = /^[A-Za-z0-9_-]{1,64}$/
+// El facturador solo mira las últimas 48 horas: más viejo que 3 días no vale la pena reintentarlo.
+const DIAS_DE_REINTENTO = 3
+const REINTENTOS_POR_LLAMADA = 10
+const ESPERA_REINTENTO_MS = 2000
+
+// -> { url, secreto } si la caja tiene que avisar al facturador por esta cuenta; si no, null.
+const configDeAviso = (env, cuenta) => {
+  const emisor = emisoresDeEntorno(env?.FACTURADOR_EMISORES).get(cuenta)
+  return env?.FACTURADOR_URL && env?.FACTURADOR_SECRETO && emisor
+    ? { url: env.FACTURADOR_URL, secreto: env.FACTURADOR_SECRETO, emisor }
+    : null
+}
+
+// Manda un aviso y, solo si salió, lo marca. Nunca lanza: la venta no depende del facturador.
+async function avisarYMarcar(deps, cuenta, f, esperaMs) {
+  const cfg = configDeAviso(deps.env, cuenta)
+  if (!cfg) return
+  const ok = await avisarVenta({
+    url: cfg.url, secreto: cfg.secreto, pagoId: String(f.ingreso_id), cuenta: f.aviso_emisor,
+    cuit: f.aviso_cuit ?? null, condicionIVA: f.aviso_condicion ?? null, ...(esperaMs ? { esperaMs } : {}),
+  }, deps.fetchImpl)
+  if (!ok) return
+  try { await deps.repo.marcarAvisado(cuenta, String(f.ingreso_id), deps.ahora.toISOString()) } catch { /* se reintenta */ }
+}
+
+// Los avisos que no salieron en su momento (facturador caído) se reintentan en la siguiente llamada.
+async function reintentarAvisos(cuenta, deps) {
+  if (!configDeAviso(deps.env, cuenta)) return
+  try {
+    const desde = new Date(deps.ahora.getTime() - DIAS_DE_REINTENTO * 24 * 60 * 60 * 1000).toISOString()
+    const pendientes = await deps.repo.ingresosSinAvisar(cuenta, desde, REINTENTOS_POR_LLAMADA)
+    await Promise.allSettled(pendientes.map((f) => avisarYMarcar(deps, cuenta, f, ESPERA_REINTENTO_MS)))
+  } catch { /* sin tabla o sin red: no cambia la respuesta */ }
+}
 
 const centavos = (v) => {
   if (typeof v !== 'number' || !Number.isFinite(v) || v <= 0 || v > MAX_IMPORTE) return null
@@ -72,6 +108,7 @@ async function buscar(cuerpo, deps) {
 
   const sesionMp = await tokenDeCuenta(cuenta, deps)
   if (sesionMp.error) return falla(...ERRORES_DE_TOKEN[sesionMp.error], sesionMp.error)
+  await reintentarAvisos(cuenta, deps)
 
   const ruta = '/v1/payments/search?sort=date_created&criteria=desc&range=date_created'
     + `&begin_date=NOW-${dias}DAYS&end_date=NOW&limit=${POR_PAGINA}`
@@ -123,6 +160,7 @@ async function usar(cuerpo, deps) {
 
   const sesionMp = await tokenDeCuenta(cuenta, deps)
   if (sesionMp.error) return falla(...ERRORES_DE_TOKEN[sesionMp.error], sesionMp.error)
+  await reintentarAvisos(cuenta, deps)
 
   const r = await mp(sesionMp.token, 'GET', `/v1/payments/${cuerpo.ingreso_id}`, { fetchImpl: deps.fetchImpl })
   if (r.status === 404) return falla(404, 'Mercado Pago no encuentra ese ingreso.')
@@ -137,9 +175,22 @@ async function usar(cuerpo, deps) {
     cuenta, ingreso_id: cuerpo.ingreso_id, venta_id: cuerpo.venta_id, dispositivo: cuerpo.dispositivo,
     monto: Number(p.transaction_amount), usado_en: deps.ahora.toISOString(),
   }
+  // Quedan anotados en la reserva a quién avisar y con qué CUIT (si el pagador es un cliente fijo de la libreta).
+  const aviso = configDeAviso(deps.env, cuenta)
+  if (aviso) {
+    let cliente = null
+    const clave = clavePagador(p)
+    if (clave) {
+      try { cliente = await deps.repo.leerPagador(cuenta, clave) } catch { cliente = null }
+    }
+    Object.assign(fila, { aviso_emisor: aviso.emisor, aviso_cuit: cliente?.cuit ?? null, aviso_condicion: cliente?.condicion_iva ?? null })
+  }
   const fecha = p.date_approved || p.date_created
   try {
-    if (await deps.repo.usarIngreso(fila)) return respuesta(200, { ok: true, fecha })
+    if (await deps.repo.usarIngreso(fila)) {
+      if (aviso) await avisarYMarcar(deps, cuenta, fila)
+      return respuesta(200, { ok: true, fecha })
+    }
     const antes = await deps.repo.leerIngreso(cuenta, cuerpo.ingreso_id)
     if (!antes) return falla(503, 'No se pudo reservar el ingreso. Probá de nuevo.')
     if (antes.venta_id === cuerpo.venta_id) return respuesta(200, { ok: true, fecha, repetido: true })
