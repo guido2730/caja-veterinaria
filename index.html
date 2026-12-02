@@ -2801,7 +2801,7 @@ function mpCuentasHtml(){
         return `<div class="line"><div class="ln"><span>${esc(accLabel(k))}</span><span class="tag">${e.reconectar ? 'Hay que reconectar' : 'Conectada'}</span></div>
           ${e.reconectar ? '<p class="low" style="margin:6px 0 0">Hay que volver a conectar esta cuenta: el permiso venció o se quitó. Mientras tanto cobra como siempre.</p>' : ''}
           <p class="mut" style="margin:6px 0 0">Caja QR: ${e.pos ? '<b>' + esc(e.pos.nombre) + '</b>' : 'sin elegir'} · Posnet: ${e.terminalId ? '<b>' + esc(e.terminalId) + '</b>' : 'sin elegir'}</p>
-          <div class="row" style="margin-top:8px">${mpBoton('Caja QR', accion('mpCajas'))}${mpBoton('Posnet', accion('mpTerminales'))}${e.reconectar ? mpBoton('Probar de nuevo', accion('mpProbar')) : ''}${mpBoton('Reconectar', accion('mpConectar'))}${mpBoton('Desconectar', accion('mpDesconectar'), false, 'd')}</div></div>`;
+          <div class="row" style="margin-top:8px">${mpBoton('Caja QR', accion('mpCajas'))}${mpBoton('Posnet', accion('mpTerminales'))}${e.reconectar ? '' : mpBoton('Pagadores', accion('mpPagadores'))}${e.reconectar ? mpBoton('Probar de nuevo', accion('mpProbar')) : ''}${mpBoton('Reconectar', accion('mpConectar'))}${mpBoton('Desconectar', accion('mpDesconectar'), false, 'd')}</div></div>`;
       }).join('')}</div>`;
   }catch(e){ console.error(e); return ''; }
 }
@@ -2892,6 +2892,67 @@ async function mpTerminales(k){
 function mpUsarTerminal(i){
   const t = mpCfg.terminales[i]; if(!t || t.modo!=='PDV') return;
   return mpCambiarConfig({accion:'modo_terminal', cuenta:mpCfg.cuenta, terminal_id:t.id, modo:'PDV'});
+}
+/* --- libreta de pagadores por transferencia: clientes fijos con CUIT, para que el facturador los facture a su nombre --- */
+const MP_CONDICIONES_IVA = [[1,'IVA Responsable Inscripto'],[4,'IVA Sujeto Exento'],[5,'Consumidor Final'],[6,'Responsable Monotributo'],[7,'Sujeto No Categorizado'],[8,'Proveedor del Exterior'],[9,'Cliente del Exterior'],[10,'IVA Liberado - Ley N° 19.640'],[13,'Monotributista Social'],[15,'IVA No Alcanzado'],[16,'Monotributo Trabajador Independiente Promovido']];
+let mpPag = {cuenta:'', filas:[], incompleto:false}, mpPagGuardando = false;
+function mpCuitValido(t){
+  const d = String(t || '').replace(/\D/g, '');
+  if(!/^\d{11}$/.test(d)) return false;
+  const suma = [5,4,3,2,7,6,5,4,3,2].reduce((a, p, i) => a + p * Number(d[i]), 0), resto = suma % 11, dv = resto === 0 ? 0 : 11 - resto;
+  return dv !== 10 && dv === Number(d[10]);
+}
+const mpPagTitulo = () => 'Pagadores · ' + esc(accLabel(mpPag.cuenta));
+function mpPagadoresHtml(aviso){
+  const f = mpPag.filas;
+  return `<h2>${mpPagTitulo()}</h2>
+    <p class="mut" style="margin-top:0">Quien te transfiere desde otro banco no deja su CUIT. Si lo cargás acá, cuando cobres su transferencia como venta se factura a su nombre. Los demás salen como Consumidor Final.</p>
+    ${aviso ? `<p class="out">${esc(aviso)}</p>` : ''}
+    ${f.length ? f.map((x, i) => `<div class="line"><div class="ln"><span style="overflow-wrap:anywhere">${esc(x.nombre || 'Sin nombre')}</span>${x.asignado ? '<span class="tag">Cliente fijo</span>' : ''}</div>
+      <p class="mut" style="margin:4px 0 0;font-size:13px">Última: ${fmt(x.ultimo && x.ultimo.monto)} · ${esc(mpTransfHora(x.ultimo && x.ultimo.fecha))}${x.asignado ? ' · CUIT ' + esc(x.asignado.cuit) : ''}</p>
+      ${x.clave ? `<div class="row" style="margin-top:8px">${mpBoton(x.asignado ? 'Cambiar' : 'Asignar CUIT', `mpPagadorAsignar(${i})`)}${x.asignado ? mpBoton('Quitar', `mpPagadorQuitar(${i})`, false, 'd') : ''}</div>` : '<p class="mut" style="margin:4px 0 0;font-size:13px">Sin identificar: Mercado Pago no informa quién es.</p>'}</div>`).join('') : '<p class="mut">Todavía no hay transferencias recientes.</p>'}
+    ${mpPag.incompleto ? '<p class="mut" style="font-size:13px">Hay más pagadores de los que se muestran.</p>' : ''}
+    ${mpCerrarDlgBtn}`;
+}
+async function mpPagadores(k){
+  const titulo = 'Pagadores · ' + esc(accLabel(k));
+  mpAbrirLista(titulo);
+  const r = await mpFuncion('mp-ingresos', {accion:'pagadores', cuenta:k});
+  if(!dlg.open) return;
+  const lista = r.status===200 && r.cuerpo && Array.isArray(r.cuerpo.pagadores) ? r.cuerpo.pagadores : null;
+  mpPag = {cuenta:k, filas:lista || [], incompleto:!!(r.cuerpo && r.cuerpo.incompleto)};
+  if(!lista){ modal(`<h2>${titulo}</h2><p class="out">${esc(mpErrorDe(r, MP_SIN_RESPUESTA))}</p>${mpCerrarDlgBtn}`); return; }
+  modal(mpPagadoresHtml());
+}
+function mpPagadorAsignar(i){
+  const x = mpPag.filas[i]; if(!x || !x.clave) return;
+  modal(`<h2>${mpPagTitulo()}</h2><p style="margin-top:0"><b>${esc(x.nombre || 'Sin nombre')}</b></p>
+    <div class="field"><label>CUIT</label><input id="mpp-cuit" inputmode="numeric" autocomplete="off" placeholder="20-12345678-9" value="${esc(x.asignado ? x.asignado.cuit : '')}"></div>
+    <div class="field"><label>Condición frente al IVA</label><select id="mpp-iva"><option value="">Elegí…</option>${MP_CONDICIONES_IVA.map(([id, n]) => `<option value="${id}"${x.asignado && x.asignado.condicion_iva === id ? ' selected' : ''}>${esc(n)}</option>`).join('')}</select></div>
+    <div id="mppmsg" class="out" role="status" style="margin:8px 0"></div>
+    <button class="b" onclick="mpPagadorGuardar(${i})">Guardar</button>
+    <button class="s" style="width:100%;margin-top:8px" onclick="mpPagadores('${mpPag.cuenta}')">Volver</button>`);
+}
+async function mpPagadorGuardar(i){
+  const x = mpPag.filas[i]; if(!x || !x.clave || mpPagGuardando) return;
+  const msg = t => { const e = $('#mppmsg'); if(e) e.textContent = t; };
+  const cuit = String($('#mpp-cuit').value || '').replace(/\D/g, ''), cond = Number($('#mpp-iva').value);
+  if(!mpCuitValido(cuit)){ msg('El CUIT no es válido. Revisalo: tiene 11 dígitos.'); return; }
+  if(!MP_CONDICIONES_IVA.some(([id]) => id === cond)){ msg('Elegí la condición frente al IVA.'); return; }
+  mpPagGuardando = true; msg('Guardando…');
+  try{
+    const r = await mpFuncion('mp-ingresos', {accion:'asignar_pagador', cuenta:mpPag.cuenta, clave:x.clave, nombre:x.nombre || undefined, cuit, condicion_iva:cond});
+    if(r.status!==200){ msg(mpErrorDe(r, MP_SIN_RESPUESTA)); return; }
+  } finally { mpPagGuardando = false; }
+  return mpPagadores(mpPag.cuenta);
+}
+async function mpPagadorQuitar(i){
+  const x = mpPag.filas[i]; if(!x || !x.clave || !x.asignado) return;
+  if(!confirm('¿Quitar a "' + (x.nombre || 'este pagador') + '" de los clientes fijos? Sus próximas transferencias se facturan como Consumidor Final.')) return;
+  const r = await mpFuncion('mp-ingresos', {accion:'quitar_pagador', cuenta:mpPag.cuenta, clave:x.clave});
+  if(!dlg.open) return;
+  if(r.status!==200){ modal(mpPagadoresHtml(mpErrorDe(r, MP_SIN_RESPUESTA))); return; }
+  return mpPagadores(mpPag.cuenta);
 }
 const mpModoTexto = m => m==='PDV' ? 'Modo PDV: cobra solo lo que manda la caja' : m==='STANDALONE' ? 'Modo normal: cobra por su cuenta' : 'Modo ' + (m || 'desconocido');
 /* Pasa un posnet de modo normal (STANDALONE) a PDV, o lo devuelve. Solo entre esos dos y solo desde el modo contrario; con confirmación,

@@ -1420,3 +1420,97 @@ test('registro con una subida que no responde: falla limpio, no sincroniza en pa
   assert.equal(nube('products').find((f) => f.id === 'uni').data.stock, 4)
   app.cerrar()
 })
+
+// --- libreta de pagadores por transferencia (Configuración) -----------------------------------------
+const FILAS_PAGADORES = [
+  { clave: 'ext:x-1', nombre: 'Ana Perez', ultimo: { id: '3', fecha: '2026-12-01T12:00:00.000-04:00', monto: 6000 }, asignado: { cuit: '20111111112', condicion_iva: 6 } },
+  { clave: 'ext:y-2', nombre: '<b>Beto</b> Gomez', ultimo: { id: '2', fecha: '2026-11-30T12:00:00.000-04:00', monto: 14000 }, asignado: null },
+  { clave: null, nombre: 'Sin Id', ultimo: { id: '1', fecha: '2026-11-29T12:00:00.000-04:00', monto: 500 }, asignado: null },
+]
+
+test('pagadores: cada cuenta conectada tiene su botón y las que piden reconectar no', async () => {
+  const app = await abrir({ servidor: servidorFalso({ estado: cuentas({ a: { ...LISTA_B, reconectar: true }, b: LISTA_B }) }) })
+  const html = verConfig(app)
+  assert.match(html, /mpPagadores\('b'\)/)
+  assert.doesNotMatch(html, /mpPagadores\('a'\)/)
+  assert.doesNotMatch(html, /mpPagadores\('c'\)/)
+  manejadoresValidos(app, html)
+  app.cerrar()
+})
+
+test('pagadores: la lista muestra clientes fijos, escapa el nombre y no deja asignar a quien no se identifica', async () => {
+  const servidor = servidorFalso()
+  servidor.respuestas.pagadores = () => ({ status: 200, cuerpo: { pagadores: FILAS_PAGADORES, incompleto: false } })
+  const app = await abrir({ servidor })
+  await app.run(`mpPagadores('b')`)
+  assert.deepEqual(app.cobros.otras.find((x) => x.accion === 'pagadores'), { nombre: 'mp-ingresos', accion: 'pagadores', cuenta: 'b' })
+  const d = app.html('#dlg')
+  assert.match(d, /Ana Perez/)
+  assert.match(d, /Cliente fijo/)
+  assert.match(d, /20111111112/)
+  assert.doesNotMatch(d, /<b>Beto<\/b>/, 'el nombre del servidor va escapado')
+  assert.match(d, /&lt;b&gt;Beto/)
+  assert.match(d, /Sin identificar/)
+  assert.equal([...d.matchAll(/mpPagadorAsignar\(\d+\)/g)].length, 2, 'asignar o cambiar solo para los que tienen identificador')
+  manejadoresValidos(app, d)
+  app.cerrar()
+})
+
+test('pagadores: asignar valida el CUIT y la condición antes de llamar al servidor', async () => {
+  const servidor = servidorFalso()
+  servidor.respuestas.pagadores = () => ({ status: 200, cuerpo: { pagadores: FILAS_PAGADORES, incompleto: false } })
+  const app = await abrir({ servidor })
+  await app.run(`mpPagadores('b')`)
+  app.run('mpPagadorAsignar(1)')
+  const form = app.html('#dlg')
+  assert.ok(form.includes('id="mpp-cuit"') && form.includes('id="mpp-iva"'))
+  assert.match(form, /Monotributo/)
+  manejadoresValidos(app, form)
+
+  app.el('#mpp-cuit').value = '20111111111'; app.el('#mpp-iva').value = '6'
+  await app.run('mpPagadorGuardar(1)')
+  assert.match(app.el('#mppmsg').textContent, /CUIT/)
+  app.el('#mpp-cuit').value = '20-11111111-2'; app.el('#mpp-iva').value = ''
+  await app.run('mpPagadorGuardar(1)')
+  assert.match(app.el('#mppmsg').textContent, /condición/i)
+  assert.ok(!app.cobros.otras.some((x) => x.accion === 'asignar_pagador'), 'nada llegó al servidor')
+  app.cerrar()
+})
+
+test('pagadores: asignar manda el pedido exacto, y un error del servidor se muestra sin cerrar', async () => {
+  let falla = true
+  const servidor = servidorFalso()
+  servidor.respuestas.pagadores = () => ({ status: 200, cuerpo: { pagadores: FILAS_PAGADORES, incompleto: false } })
+  servidor.respuestas.asignar_pagador = () => (falla
+    ? { status: 503, cuerpo: { error: 'No se pudo usar la libreta de pagadores.' } }
+    : { status: 200, cuerpo: { ok: true } })
+  const app = await abrir({ servidor })
+  await app.run(`mpPagadores('b')`)
+  app.run('mpPagadorAsignar(1)')
+  app.el('#mpp-cuit').value = '20-11111111-2'; app.el('#mpp-iva').value = '6'
+  await app.run('mpPagadorGuardar(1)')
+  assert.match(app.el('#mppmsg').textContent, /No se pudo usar la libreta/)
+  assert.ok(app.el('#dlg').open, 'el diálogo sigue abierto')
+  falla = false
+  await app.run('mpPagadorGuardar(1)')
+  const pedido = app.cobros.otras.filter((x) => x.accion === 'asignar_pagador').at(-1)
+  assert.deepEqual([pedido.cuenta, pedido.clave, pedido.cuit, pedido.condicion_iva], ['b', 'ext:y-2', '20111111112', 6])
+  assert.equal(typeof pedido.condicion_iva, 'number')
+  app.cerrar()
+})
+
+test('pagadores: quitar pide confirmación y recién entonces llama al servidor', async () => {
+  let si = false
+  const servidor = servidorFalso()
+  servidor.respuestas.pagadores = () => ({ status: 200, cuerpo: { pagadores: FILAS_PAGADORES, incompleto: false } })
+  servidor.respuestas.quitar_pagador = () => ({ status: 200, cuerpo: { ok: true } })
+  const app = await abrir({ servidor, confirmar: () => si })
+  await app.run(`mpPagadores('b')`)
+  await app.run('mpPagadorQuitar(0)')
+  assert.match(app.confirms.at(-1), /Ana Perez/)
+  assert.ok(!app.cobros.otras.some((x) => x.accion === 'quitar_pagador'))
+  si = true
+  await app.run('mpPagadorQuitar(0)')
+  assert.equal(app.cobros.otras.find((x) => x.accion === 'quitar_pagador').clave, 'ext:x-1')
+  app.cerrar()
+})
